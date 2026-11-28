@@ -65,7 +65,9 @@ async fn home() -> Redirect {
 /// Same rules as the API guard: the name part of `Host` must be a loopback name.
 fn is_loopback_host(authority: &str) -> bool {
     let name = if authority.starts_with('[') {
-        authority.find(']').map_or(authority, |end| &authority[..=end])
+        authority
+            .find(']')
+            .map_or(authority, |end| &authority[..=end])
     } else {
         match authority.rsplit_once(':') {
             Some((name, port)) if port.chars().all(|c| c.is_ascii_digit()) => name,
@@ -76,7 +78,10 @@ fn is_loopback_host(authority: &str) -> bool {
 }
 
 async fn guard_host(request: Request, next: Next) -> Response {
-    let host = request.headers().get(HOST).and_then(|value| value.to_str().ok());
+    let host = request
+        .headers()
+        .get(HOST)
+        .and_then(|value| value.to_str().ok());
     let allowed = match host {
         Some(host) => is_loopback_host(host),
         None => true,
