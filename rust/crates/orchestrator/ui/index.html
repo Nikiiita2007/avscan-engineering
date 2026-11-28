@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang='ru'>
+<head>
+<meta charset='utf-8'>
+<meta name='viewport' content='width=device-width, initial-scale=1'>
+<meta name='color-scheme' content='light dark'>
+<title>AVScan: панель</title>
+<link rel='stylesheet' href='/ui/app.css'>
+<script src='/ui/app.js' defer></script>
+</head>
+<body>
+<a class='skip' href='#modules-title'>К списку модулей</a>
+<header class='top'>
+<h1>AVScan</h1>
+<p id='conn' class='conn conn-wait'>Проверка связи...</p>
+<button id='open-settings' type='button'>Настройки</button>
+</header>
+<div id='alert' role='alert' class='banner banner-bad'></div>
+<div id='critical' role='alert' class='banner banner-bad'></div>
+<div id='noauth' class='banner banner-warn' hidden>Авторизация выключена: любая программа на этом компьютере может управлять модулями.</div>
+<main>
+<p id='summary' class='summary' role='status'>Загрузка...</p>
+<p id='message' class='message' role='status' aria-live='polite'></p>
+
+<section aria-labelledby='modules-title'>
+<h2 id='modules-title'>Модули</h2>
+<table id='modules-table'>
+<caption class='sr'>Состояние модулей</caption>
+<thead><tr><th scope='col'>Модуль</th><th scope='col'>Состояние</th><th scope='col'>Команды</th><th scope='col'>Действия</th></tr></thead>
+<tbody id='modules-body'></tbody>
+</table>
+<p id='modules-empty' hidden>Модули не настроены.</p>
+</section>
+
+<section aria-labelledby='check-title'>
+<h2 id='check-title'>Проверка</h2>
+<form id='check-form' class='form'>
+<label>Модуль <select id='chk-module'></select></label>
+<label>Команда <select id='chk-command'></select></label>
+<label>Имя аргумента <input id='chk-arg' type='text' value='paths' autocomplete='off'></label>
+<label class='wide'>Пути, по одному в строке <textarea id='chk-paths' rows='4' spellcheck='false'></textarea></label>
+<div class='row'>
+<button id='chk-run' type='submit'>Запустить проверку</button>
+<button id='chk-cancel' type='button' hidden>Отмена ожидания</button>
+<span id='chk-wait'></span>
+</div>
+</form>
+</section>
+
+<section aria-labelledby='find-title'>
+<h2 id='find-title'>Находки</h2>
+<p class='hint'>Находки хранятся в памяти страницы (до 1000) и пропадают при перезагрузке. Записи из истории оркестратора помечены.</p>
+<div class='filters'>
+<label>Уровень
+<select id='f-level'>
+<option value=''>Все</option>
+<option value='critical'>CRITICAL</option>
+<option value='high'>HIGH</option>
+<option value='medium'>MEDIUM</option>
+<option value='low'>LOW</option>
+</select>
+</label>
+<label>Модуль <select id='f-module'><option value=''>Все</option></select></label>
+<label>Текст <input id='f-text' type='search' autocomplete='off'></label>
+</div>
+<div id='find-wrap' class='table-wrap'>
+<table id='find-table'>
+<caption class='sr'>Находки</caption>
+<thead><tr><th scope='col'>Время</th><th scope='col'>Уровень</th><th scope='col'>rule</th><th scope='col'>Модуль</th><th scope='col'>Описание</th></tr></thead>
+<tbody id='find-body'></tbody>
+</table>
+</div>
+<p id='find-empty'>Находок нет с момента открытия панели.</p>
+</section>
+
+<details id='dev' class='dev'>
+<summary>Для разработчика</summary>
+<h3>Сырая лента шины</h3>
+<pre id='raw' class='raw' tabindex='0'></pre>
+<h3>Отправить событие</h3>
+<form id='pub-form' class='form'>
+<label>Тема <input id='pub-topic' type='text' value='host.ping' autocomplete='off'></label>
+<label class='wide'>Данные (JSON-объект) <textarea id='pub-data' rows='3' spellcheck='false'>{}</textarea></label>
+<div class='row'><button type='submit'>Отправить</button></div>
+</form>
+</details>
+</main>
+
+<dialog id='settings'>
+<form method='dialog' class='form'>
+<h2>Настройки</h2>
+<p>Адрес API: <code id='api-addr'></code></p>
+<p id='auth-state'></p>
+<label>Токен <input id='token' type='password' autocomplete='off'></label>
+<p class='hint'>Токен хранится только в памяти этой вкладки: не в адресе, не в localStorage и не в журнале.</p>
+<div class='row'>
+<button id='token-apply' type='button'>Применить</button>
+<button value='close'>Закрыть</button>
+</div>
+</form>
+</dialog>
+</body>
+</html>
