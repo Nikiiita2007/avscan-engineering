@@ -73,7 +73,9 @@ fn take_value(iter: &mut std::slice::Iter<'_, String>, name: &str) -> Result<Str
 fn parse_port(text: &str) -> Result<u16, String> {
     match text.parse::<u16>() {
         Ok(port) if port >= 1024 => Ok(port),
-        _ => Err(format!("bad port '{text}': use a number from 1024 to 65535")),
+        _ => Err(format!(
+            "bad port '{text}': use a number from 1024 to 65535"
+        )),
     }
 }
 
@@ -84,7 +86,9 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
         match arg.as_str() {
             "--app-dir" => options.app_dir = Some(PathBuf::from(take_value(&mut iter, arg)?)),
             "--data-dir" => options.data_dir = Some(PathBuf::from(take_value(&mut iter, arg)?)),
-            "--root" => options.roots.push(PathBuf::from(take_value(&mut iter, arg)?)),
+            "--root" => options
+                .roots
+                .push(PathBuf::from(take_value(&mut iter, arg)?)),
             "--port" => options.port = Some(parse_port(&take_value(&mut iter, arg)?)?),
             "--no-browser" => options.no_browser = true,
             "--no-clipboard" => options.no_clipboard = true,
@@ -170,15 +174,17 @@ fn scan_roots(options: &Options) -> Result<Vec<PathBuf>, String> {
         roots.extend(env::split_paths(&list).filter(|path| !path.as_os_str().is_empty()));
     }
     if roots.is_empty() {
-        let root = default_root()
-            .ok_or_else(|| "cannot find the user folder: use --root".to_string())?;
-        fs::create_dir_all(&root)
-            .map_err(|e| format!("cannot create {}: {e}", root.display()))?;
+        let root =
+            default_root().ok_or_else(|| "cannot find the user folder: use --root".to_string())?;
+        fs::create_dir_all(&root).map_err(|e| format!("cannot create {}: {e}", root.display()))?;
         roots.push(root);
     }
     for root in &roots {
         if !root.is_dir() {
-            return Err(format!("the scan folder does not exist: {}", root.display()));
+            return Err(format!(
+                "the scan folder does not exist: {}",
+                root.display()
+            ));
         }
     }
     Ok(roots)
@@ -409,8 +415,14 @@ fn run(options: &Options) -> Result<bool, String> {
     let layout = Layout::new(&app_dir);
     let missing = layout.missing();
     if !missing.is_empty() {
-        let names: Vec<String> = missing.iter().map(|path| path.display().to_string()).collect();
-        return Err(format!("the package is incomplete, missing: {}", names.join(", ")));
+        let names: Vec<String> = missing
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect();
+        return Err(format!(
+            "the package is incomplete, missing: {}",
+            names.join(", ")
+        ));
     }
     let data = find_data_dir(options)?;
     fs::create_dir_all(&data).map_err(|e| format!("cannot create {}: {e}", data.display()))?;
@@ -624,8 +636,12 @@ mod tests {
     fn health_replies_are_recognised() {
         let good = "HTTP/1.1 200 OK\r\ncontent-type: text/plain\r\n\r\n{\"status\":\"ok\"}";
         assert!(is_health_reply(good));
-        assert!(!is_health_reply("HTTP/1.1 403 Forbidden\r\n\r\n{\"error\":\"x\"}"));
-        assert!(!is_health_reply("HTTP/1.1 200 OK\r\n\r\n{\"status\":\"bad\"}"));
+        assert!(!is_health_reply(
+            "HTTP/1.1 403 Forbidden\r\n\r\n{\"error\":\"x\"}"
+        ));
+        assert!(!is_health_reply(
+            "HTTP/1.1 200 OK\r\n\r\n{\"status\":\"bad\"}"
+        ));
         assert!(!is_health_reply(""));
     }
 
