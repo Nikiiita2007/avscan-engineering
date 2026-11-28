@@ -9,3 +9,4 @@ pub mod hosted;
 pub mod pipe;
 pub mod session;
 pub mod supervisor;
+pub mod ui;

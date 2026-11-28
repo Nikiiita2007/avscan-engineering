@@ -15,6 +15,7 @@ use avscan_orchestrator::client;
 use avscan_orchestrator::config::Config;
 use avscan_orchestrator::hosted::{split_hosted, HostedRunner};
 use avscan_orchestrator::supervisor::{load_specs, Orchestrator, RunOptions};
+use avscan_orchestrator::ui;
 
 /// Shorter tokens are too easy to guess; the API is reachable by every local user.
 const MIN_TOKEN_LEN: usize = 16;
@@ -62,7 +63,8 @@ async fn main() -> Result<()> {
     let orchestrator = Orchestrator::start(specs, RunOptions::default());
     let hosted = HostedRunner::start(hosted, RunOptions::default());
     let shared = Arc::new(Mutex::new(orchestrator));
-    let app = api::router_with_token(Arc::clone(&shared), cli.token.clone());
+    let routes = api::router_with_token(Arc::clone(&shared), cli.token.clone());
+    let app = ui::with_panel(routes);
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async {
         let _ = stop_rx.await;
