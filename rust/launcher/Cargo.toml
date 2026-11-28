@@ -1,0 +1,14 @@
+[package]
+name = "avscan-launcher"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Starts the AVScan orchestrator from a packaged folder and opens the web panel"
+
+# Not a member of the rust/ workspace: the launcher has no dependencies and its own lock file.
+[workspace]
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
