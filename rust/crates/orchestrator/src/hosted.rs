@@ -158,7 +158,9 @@ mod platform {
         _opts: &RunOptions,
     ) -> Outcome {
         let name = &module.pipe;
-        Outcome::Failed(format!("named pipe {name} is not supported on this platform"))
+        Outcome::Failed(format!(
+            "named pipe {name} is not supported on this platform"
+        ))
     }
 }
 

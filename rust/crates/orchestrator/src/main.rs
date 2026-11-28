@@ -38,7 +38,11 @@ async fn main() -> Result<()> {
         Command::Serve { listen } => listen.unwrap_or(config.listen_addr()?),
         _ => {
             let total = specs.len() + hosted.len();
-            info!(modules = total, hosted = hosted.len(), "configuration validated");
+            info!(
+                modules = total,
+                hosted = hosted.len(),
+                "configuration validated"
+            );
             return Ok(());
         }
     };

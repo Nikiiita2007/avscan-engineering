@@ -66,7 +66,10 @@ mod tests {
 
     #[test]
     fn default_names_follow_the_module_id() {
-        assert_eq!(default_pipe_name("log_hunter"), r"\\.\pipe\avscan.log_hunter");
+        assert_eq!(
+            default_pipe_name("log_hunter"),
+            r"\\.\pipe\avscan.log_hunter"
+        );
         assert!(is_valid_pipe_name(&default_pipe_name("log_hunter")));
     }
 
