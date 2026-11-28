@@ -14,8 +14,8 @@
 //! `paths` are used; with neither, the command is refused. The analysis runs
 //! on a worker thread (at most `MAX_WORKERS` at a time), so `ping` is answered
 //! while it runs. `stop` waits for the analyses that are still running. The
-//! files named in the start config are analyzed before the module serves
-//! requests, so a large one delays the first `ping` answer.
+//! files named in the start config are analyzed on a worker thread too (unless
+//! `follow` is set), so a large one does not delay the first `ping` answer.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
@@ -303,18 +303,29 @@ pub fn run<R: Read>(mut input: R, output: Box<dyn Write + Send>) -> Result<(), M
     out.send(&reply("started", json!({})))?;
 
     let sink = alert_sink(&out);
+    let mut workers = Workers::new(MAX_WORKERS);
     let mut followers = Vec::new();
+    let mut startup = Vec::new();
     for path in &config.paths {
         if config.follow {
             let rules = config.rules.clone();
             let follower = Follower::start(path.clone(), rules, Arc::clone(&sink), notifier(&out));
             followers.push(follower);
         } else {
-            analyze_file(&out, path, &config.rules, &sink);
+            startup.push(path.clone());
         }
     }
+    if !startup.is_empty() && workers.try_acquire() {
+        let out = out.clone();
+        let rules = config.rules.clone();
+        let sink = Arc::clone(&sink);
+        workers.spawn(move || {
+            for path in &startup {
+                analyze_file(&out, path, &rules, &sink);
+            }
+        });
+    }
 
-    let mut workers = Workers::new(MAX_WORKERS);
     let exit = serve(&mut input, &mut frames, &out, &config, &sink, &mut workers);
     workers.join_all();
     drop(followers);

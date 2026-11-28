@@ -17,7 +17,7 @@
 //! The scan of a command or an event runs on a worker thread (at most
 //! `MAX_WORKERS` at a time), so `ping` is answered while it runs; `stop` waits
 //! for the scans that are still running. The paths named in the start config
-//! are scanned before the module serves requests, so a large tree delays the
+//! are scanned on a worker thread too, so a large tree does not delay the
 //! first `ping` answer.
 
 use std::io::{Read, Write};
@@ -321,11 +321,12 @@ pub fn run<R: Read, W: Write + Send + 'static>(mut input: R, output: W) -> Resul
     let config_value = start.payload.get("config").cloned().unwrap_or(Value::Null);
     let config = ModuleConfig::from_value(&config_value);
     out.send(&reply("started", json!({})))?;
-    if !config.paths.is_empty() {
-        publish_scan(&out, &config.paths, &config.options)?;
-    }
 
     let mut workers = Workers::new(MAX_WORKERS);
+    if !config.paths.is_empty() {
+        let paths = config.paths.clone();
+        spawn_scan(&mut workers, &out, &config.options, paths, Answer::Silent);
+    }
     let stopped = serve(&mut input, &mut frames, &out, &config, &mut workers);
     workers.join_all();
     if stopped? {
