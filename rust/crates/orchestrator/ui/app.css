@@ -1,0 +1,89 @@
+:root {
+  color-scheme: light dark;
+  --bg: #f6f7f9;
+  --fg: #1b1f24;
+  --muted: #59636e;
+  --panel: #ffffff;
+  --line: #c9d1d9;
+  --accent: #0b5cad;
+  --accent-fg: #ffffff;
+  --ok: #1a6b2f;
+  --warn: #8a5a00;
+  --bad: #b3261e;
+  --crit: #b3261e;
+  --high: #b34700;
+  --med: #7a5f00;
+  --low: #3b5a7a;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #12161b;
+    --fg: #e6e9ed;
+    --muted: #a3adb8;
+    --panel: #1b2128;
+    --line: #3a4450;
+    --accent: #6cb2ff;
+    --accent-fg: #07121f;
+    --ok: #6fd58a;
+    --warn: #f0c060;
+    --bad: #ff8f87;
+    --crit: #ff8f87;
+    --high: #ffb072;
+    --med: #e8cf6a;
+    --low: #9cc0e6;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 system-ui, sans-serif; }
+main { max-width: 70rem; margin: 0 auto; padding: 0 1rem 3rem; }
+h1, h2, h3 { line-height: 1.25; }
+h2 { margin-top: 2rem; font-size: 1.2rem; }
+h3 { font-size: 1rem; }
+code, pre { font-family: ui-monospace, Consolas, monospace; font-size: 0.9em; }
+.sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.skip { position: absolute; left: -999px; }
+.skip:focus { left: 0.5rem; top: 0.5rem; background: var(--panel); padding: 0.5rem; z-index: 5; }
+.top { display: flex; flex-wrap: wrap; align-items: center; gap: 1rem; padding: 0.75rem 1rem; background: var(--panel); border-bottom: 1px solid var(--line); }
+.top h1 { margin: 0; font-size: 1.3rem; }
+.conn { margin: 0 auto 0 0; }
+.conn-ok { color: var(--ok); }
+.conn-bad { color: var(--bad); font-weight: 600; }
+.conn-wait { color: var(--muted); }
+.banner { margin: 0; padding: 0.6rem 1rem; font-weight: 600; }
+.banner:empty { display: none; }
+.banner-bad { background: var(--bad); color: var(--bg); }
+.banner-warn { background: var(--warn); color: var(--bg); }
+.summary { font-size: 1.1rem; font-weight: 600; margin: 1rem 0 0.25rem; }
+.message { min-height: 1.5rem; margin: 0; color: var(--muted); }
+.hint { color: var(--muted); margin: 0.25rem 0 0.75rem; }
+button, select, input, textarea { font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 4px; padding: 0.3rem 0.6rem; min-height: 28px; }
+button { cursor: pointer; background: var(--accent); color: var(--accent-fg); border-color: var(--accent); }
+button:disabled { opacity: 0.5; cursor: default; }
+:focus-visible { outline: 3px solid var(--accent); outline-offset: 2px; }
+table { width: 100%; border-collapse: collapse; background: var(--panel); border: 1px solid var(--line); }
+th, td { text-align: left; vertical-align: top; padding: 0.5rem 0.75rem; border-bottom: 1px solid var(--line); }
+thead th { background: var(--bg); }
+.table-wrap { overflow-x: auto; }
+.actions { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+.badge, .sev { font-weight: 700; white-space: nowrap; }
+.badge.ok { color: var(--ok); }
+.badge.warn { color: var(--warn); }
+.badge.bad { color: var(--bad); }
+.badge.muted { color: var(--muted); }
+.sev-critical { color: var(--crit); }
+.sev-high { color: var(--high); }
+.sev-medium { color: var(--med); }
+.sev-low { color: var(--low); }
+.tag { color: var(--muted); font-size: 0.85em; }
+.err p { margin: 0.25rem 0 0; max-width: 32rem; overflow-wrap: anywhere; }
+.form { display: grid; grid-template-columns: repeat(auto-fit, minmax(14rem, 1fr)); gap: 0.75rem; }
+.form label { display: flex; flex-direction: column; gap: 0.25rem; }
+.form .wide, .form .row, .form h2, .form p { grid-column: 1 / -1; }
+.row { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
+.filters { display: flex; flex-wrap: wrap; gap: 1rem; margin-bottom: 0.75rem; }
+.filters label { display: flex; flex-direction: column; gap: 0.25rem; }
+details pre, .raw { margin: 0.5rem 0 0; padding: 0.5rem; max-height: 18rem; overflow: auto; background: var(--bg); border: 1px solid var(--line); white-space: pre-wrap; overflow-wrap: anywhere; }
+summary { cursor: pointer; }
+.dev { margin-top: 2rem; }
+dialog { background: var(--panel); color: var(--fg); border: 1px solid var(--line); border-radius: 6px; max-width: 32rem; width: 92vw; }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; transition: none !important; } }

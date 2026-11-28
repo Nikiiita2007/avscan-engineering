@@ -126,6 +126,8 @@ static void test_api() {
 
 struct Client {
   int fd = -1;
+  // Bytes received but not yet consumed: several responses can arrive in one recv().
+  mutable std::string pending;
   explicit Client(std::uint16_t port) {
     fd = ::socket(AF_INET, SOCK_STREAM, 0);
     sockaddr_in a{};
@@ -143,7 +145,7 @@ struct Client {
   void send(const std::string& s) const { (void)::send(fd, s.data(), s.size(), MSG_NOSIGNAL); }
   // Reads one response; returns status (0 on failure).
   int read_response(std::string& body) const {
-    std::string buf;
+    std::string& buf = pending;
     char tmp[4096];
     std::size_t end;
     while ((end = buf.find("\r\n\r\n")) == std::string::npos) {
@@ -161,6 +163,7 @@ struct Client {
       buf.append(tmp, static_cast<std::size_t>(n));
     }
     body = buf.substr(end + 4, len);
+    buf.erase(0, end + 4 + len);
     return status;
   }
   int call(const std::string& method, const std::string& path, const std::string& json, std::string& body) const {
