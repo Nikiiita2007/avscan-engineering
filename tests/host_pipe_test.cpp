@@ -23,17 +23,24 @@ void check(bool ok, const char* what) {
 
 const std::chrono::milliseconds kNow(0);
 
-// A scripted peer: `chunks` is what it sends, `written` is what the host wrote to it.
-struct FakeStream : ByteStream {
-    std::deque<std::string> chunks;
+// What the host did to a stream. It outlives the stream: the transport destroys the stream when it drops it.
+struct Log {
     std::string written;
+    int closeCalls = 0;
+};
+
+// A scripted peer: `chunks` is what it sends. Only touch it through `raw` while the transport still owns it.
+struct FakeStream : ByteStream {
+    explicit FakeStream(std::shared_ptr<Log> l) : log(std::move(l)) {}
+
+    std::shared_ptr<Log> log;
+    std::deque<std::string> chunks;
     bool closed = false;  // once the chunks are used up, reads report Closed instead of Timeout
     bool failWrites = false;
-    int closeCalls = 0;
 
     bool write(const void* d, std::size_t n) override {
         if (failWrites) return false;
-        written.append(static_cast<const char*>(d), n);
+        log->written.append(static_cast<const char*>(d), n);
         return true;
     }
     Read read(void* buf, std::size_t cap, std::size_t& got, std::chrono::milliseconds) override {
@@ -46,7 +53,7 @@ struct FakeStream : ByteStream {
         if (c.empty()) chunks.pop_front();
         return Read::Data;
     }
-    void close() override { ++closeCalls; }
+    void close() override { ++log->closeCalls; }
 };
 
 std::string frameOf(const char* type, const std::string& id = "") {
@@ -57,12 +64,17 @@ std::string frameOf(const char* type, const std::string& id = "") {
     return *encodeFrame(m);
 }
 
-using Rig = std::pair<std::unique_ptr<StreamTransport>, FakeStream*>;
+struct Rig {
+    std::unique_ptr<StreamTransport> t;
+    FakeStream* raw;  // valid only until the transport drops the stream
+    std::shared_ptr<Log> log;
+};
 
 Rig makeRig() {
-    auto s = std::make_unique<FakeStream>();
+    auto log = std::make_shared<Log>();
+    auto s = std::make_unique<FakeStream>(log);
     FakeStream* raw = s.get();
-    return Rig{std::make_unique<StreamTransport>(std::move(s)), raw};
+    return Rig{std::make_unique<StreamTransport>(std::move(s)), raw, log};
 }
 
 Manifest sampleManifest() {
@@ -169,26 +181,26 @@ void windowsPipeRoundTrip() {
 
 int main() {
     {
-        auto [t, raw] = makeRig();
+        auto [t, raw, log] = makeRig();
         Message hello;
         hello.type = "hello";
         hello.module = "m";
-        check(t->send(hello) && raw->written == *encodeFrame(hello), "stream: send writes exactly one encoded frame");
+        check(t->send(hello) && log->written == *encodeFrame(hello), "stream: send writes exactly one encoded frame");
     }
     {
-        auto [t, raw] = makeRig();
+        auto [t, raw, log] = makeRig();
         raw->chunks.push_back(frameOf("pong", "7"));
         auto m = t->receive(kNow);
         check(m && m->type == "pong" && m->id == "7" && m->module == "m", "stream: a whole frame is received");
     }
     {
-        auto [t, raw] = makeRig();
+        auto [t, raw, log] = makeRig();
         for (char c : frameOf("pong")) raw->chunks.push_back(std::string(1, c));
         auto m = t->receive(kNow);
         check(m && m->type == "pong", "stream: a frame that arrives byte by byte is reassembled");
     }
     {
-        auto [t, raw] = makeRig();
+        auto [t, raw, log] = makeRig();
         raw->chunks.push_back(frameOf("started") + frameOf("pong"));
         auto a = t->receive(kNow);
         auto b = t->receive(kNow);
@@ -197,22 +209,22 @@ int main() {
         check(t->connected(), "stream: running out of data is not an error");
     }
     {
-        auto [t, raw] = makeRig();
+        auto [t, raw, log] = makeRig();
         check(!t->receive(kNow) && t->connected(), "stream: a timeout keeps the connection");
         raw->chunks.push_back(frameOf("pong"));
         check(t->receive(kNow).has_value(), "stream: data that comes after a timeout is received");
     }
     {
-        auto [t, raw] = makeRig();
+        auto [t, raw, log] = makeRig();
         raw->closed = true;
         Message hello;
         hello.type = "hello";
         hello.module = "m";
-        check(!t->receive(kNow) && !t->connected() && raw->closeCalls == 1, "stream: a closed peer drops the stream");
-        check(!t->send(hello) && raw->written.empty(), "stream: nothing is sent after the drop");
+        check(!t->receive(kNow) && !t->connected() && log->closeCalls == 1, "stream: a closed peer drops the stream");
+        check(!t->send(hello) && log->written.empty(), "stream: nothing is sent after the drop");
     }
     {
-        auto [t, raw] = makeRig();
+        auto [t, raw, log] = makeRig();
         raw->closed = true;
         raw->chunks.push_back(frameOf("pong"));
         auto first = t->receive(kNow);
@@ -220,20 +232,20 @@ int main() {
         check(first && first->type == "pong" && !second && !t->connected(), "stream: a frame received before the close is not lost");
     }
     {
-        auto [t, raw] = makeRig();
+        auto [t, raw, log] = makeRig();
         raw->chunks.push_back(std::string(4, '\0'));
         check(!t->receive(kNow) && !t->connected() && !t->error().empty(), "stream: a malformed frame drops the stream");
     }
     {
-        auto [t, raw] = makeRig();
+        auto [t, raw, log] = makeRig();
         Message big;
         big.type = "event";
         big.module = "m";
         big.payload.set("blob", json::Value::string(std::string(kMaxFrameBytes + 1, 'x')));
-        check(!t->send(big) && raw->written.empty() && t->connected(), "stream: an oversized message is refused without dropping the stream");
+        check(!t->send(big) && log->written.empty() && t->connected(), "stream: an oversized message is refused without dropping the stream");
     }
     {
-        auto [t, raw] = makeRig();
+        auto [t, raw, log] = makeRig();
         raw->failWrites = true;
         Message hello;
         hello.type = "hello";
@@ -241,10 +253,10 @@ int main() {
         check(!t->send(hello) && !t->connected(), "stream: a failed write drops the stream");
     }
     {
-        auto [t, raw] = makeRig();
+        auto [t, raw, log] = makeRig();
         t->terminate();
         t->terminate();
-        check(!t->connected() && raw->closeCalls == 1, "stream: terminate closes the stream once");
+        check(!t->connected() && log->closeCalls == 1, "stream: terminate closes the stream once");
     }
     {
         StreamTransport t(std::make_unique<ScriptedModule>());
