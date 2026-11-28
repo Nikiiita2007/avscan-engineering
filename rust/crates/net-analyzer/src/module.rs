@@ -15,8 +15,8 @@
 //! command is refused. The analysis runs on a worker thread (at most
 //! `MAX_WORKERS` at a time), so `ping` is answered while it runs. `stop` waits
 //! for the analyses that are still running. The files named in the start
-//! config are analyzed before the module serves requests, so a large one
-//! delays the first `ping` answer.
+//! config are analyzed on a worker thread too, so a large one does not delay
+//! the first `ping` answer.
 
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
@@ -328,12 +328,20 @@ pub fn run<R: Read>(mut input: R, output: Box<dyn Write + Send>) -> Result<(), M
     out.send(&reply("started", json!({})))?;
 
     let sink = alert_sink(&out);
-    for path in &config.pcap_paths {
-        analyze_file(&out, path, &config.rules, &sink);
+    let mut workers = Workers::new(MAX_WORKERS);
+    if !config.pcap_paths.is_empty() && workers.try_acquire() {
+        let out = out.clone();
+        let rules = config.rules.clone();
+        let sink = Arc::clone(&sink);
+        let paths = config.pcap_paths.clone();
+        workers.spawn(move || {
+            for path in &paths {
+                analyze_file(&out, path, &rules, &sink);
+            }
+        });
     }
     let listener = start_listener(&out, &config, &sink);
 
-    let mut workers = Workers::new(MAX_WORKERS);
     let exit = serve(&mut input, &mut frames, &out, &config, &sink, &mut workers);
     workers.join_all();
     drop(listener);
