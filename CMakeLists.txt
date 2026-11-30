@@ -190,6 +190,18 @@ if(AV_HOST)
   target_link_libraries(avscan_module PRIVATE modkit avscan_capi)
   set_target_properties(avscan_module PROPERTIES OUTPUT_NAME avscan-module)
  endif()
+
+ # Rules of the process and autorun scanner (pure, tested everywhere) and the Windows module (see docs/PROC_SCANNER.md).
+ add_library(procscan INTERFACE)
+ target_include_directories(procscan INTERFACE libs/procscan)
+ add_executable(procscan_tests tests/procscan_test.cpp)
+ target_link_libraries(procscan_tests PRIVATE procscan)
+ add_test(NAME procscan COMMAND procscan_tests)
+ if(MSVC AND AV_CAPI)
+  add_executable(proc_scanner apps/proc_scanner.cpp)
+  target_link_libraries(proc_scanner PRIVATE modkit procscan avscan_capi shell32 ole32 advapi32)
+  set_target_properties(proc_scanner PROPERTIES OUTPUT_NAME proc-scanner)
+ endif()
 endif()
 
 # HTTP item server (variant 10: std::async + counting_semaphore + shared_mutex). Linux only (epoll).
