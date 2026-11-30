@@ -6,10 +6,20 @@ on:
     tags: ['v*']
     paths:
       - 'rust/**'
+      - 'libs/**'
+      - 'apps/**'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'vcpkg.json'
       - '.github/workflows/rust-launcher.yml'
   pull_request:
     paths:
       - 'rust/**'
+      - 'libs/**'
+      - 'apps/**'
+      - 'CMakeLists.txt'
+      - 'CMakePresets.json'
+      - 'vcpkg.json'
       - '.github/workflows/rust-launcher.yml'
   workflow_dispatch:
 
@@ -35,9 +45,57 @@ jobs:
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test
 
+  cpp:
+    name: C++ modules (MSVC + vcpkg)
+    runs-on: windows-latest
+    env:
+      VCPKG_DEFAULT_BINARY_CACHE: ${{ github.workspace }}/.vcpkg-cache
+    steps:
+      - uses: actions/checkout@v4
+      - name: Prepare vcpkg at the pinned baseline
+        shell: pwsh
+        run: |
+          $root = $env:VCPKG_INSTALLATION_ROOT
+          $bl = (Get-Content vcpkg.json -Raw | ConvertFrom-Json).'builtin-baseline'
+          git -C $root fetch origin $bl
+          git -C $root checkout --detach $bl
+          & "$root\bootstrap-vcpkg.bat" -disableMetrics
+          New-Item -ItemType Directory -Force -Path $env:VCPKG_DEFAULT_BINARY_CACHE | Out-Null
+      - name: Cache vcpkg binaries
+        uses: actions/cache@v4
+        with:
+          path: .vcpkg-cache
+          key: vcpkg-${{ runner.os }}-${{ hashFiles('vcpkg.json') }}
+          restore-keys: vcpkg-${{ runner.os }}-
+      - name: Configure (preset windows-vcpkg)
+        shell: pwsh
+        run: |
+          $env:VCPKG_ROOT = $env:VCPKG_INSTALLATION_ROOT
+          cmake --preset windows-vcpkg
+      - name: Build the C++ modules
+        shell: pwsh
+        run: cmake --build build/windows --config Release --target avscan_module proc_scanner avscan_capi
+      - name: Collect the files
+        shell: pwsh
+        run: |
+          $rel = 'build/windows/Release'
+          $dst = 'dist/cpp'
+          New-Item -ItemType Directory -Force "$dst/db" | Out-Null
+          foreach ($f in 'avscan-module.exe', 'proc-scanner.exe', 'avscan_capi.dll') {
+            if (-not (Test-Path "$rel/$f")) { throw "missing $f in $rel" }
+            Copy-Item "$rel/$f" $dst
+          }
+          Copy-Item "$rel/*.dll" $dst -ErrorAction SilentlyContinue
+          Copy-Item db/signatures.db "$dst/db/"
+          Get-ChildItem -Recurse $dst | Select-Object FullName, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cpp-modules
+          path: dist/cpp
+
   package:
     name: portable folder (Windows)
-    needs: checks
+    needs: [checks, cpp]
     runs-on: windows-latest
     permissions:
       contents: write
@@ -47,6 +105,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: rust
+      - uses: actions/download-artifact@v4
+        with:
+          name: cpp-modules
+          path: dist/cpp
       - name: Build the orchestrator and the modules
         run: cargo build --release --manifest-path rust/Cargo.toml -p avscan-orchestrator -p log-hunter -p vuln-scanner
       - name: Build the launcher
@@ -55,13 +117,18 @@ jobs:
         shell: pwsh
         run: |
           $dst = 'dist/AVScan'
-          New-Item -ItemType Directory -Force "$dst/bin", "$dst/manifests" | Out-Null
+          New-Item -ItemType Directory -Force "$dst/bin", "$dst/manifests", "$dst/db" | Out-Null
           foreach ($name in 'orchestrator', 'log-hunter', 'vuln-scanner') {
             Copy-Item "rust/target/release/$name.exe" "$dst/bin/"
           }
+          Copy-Item dist/cpp/*.exe "$dst/bin/"
+          Copy-Item dist/cpp/*.dll "$dst/bin/"
+          Copy-Item dist/cpp/db/signatures.db "$dst/db/"
           Copy-Item rust/launcher/target/release/avscan-launcher.exe $dst
           Copy-Item rust/modules/log_hunter/module.json "$dst/manifests/log_hunter.json"
           Copy-Item rust/modules/vuln_scanner/module.json "$dst/manifests/vuln_scanner.json"
+          Copy-Item rust/modules/antivirus/module.json "$dst/manifests/antivirus.json"
+          Copy-Item rust/modules/proc_scanner/module.json "$dst/manifests/proc_scanner.json"
           Copy-Item rust/launcher/dist/README.txt "$dst/README.txt"
           Get-ChildItem -Recurse $dst | Select-Object FullName, Length
       - name: Smoke test the packaged folder
@@ -96,18 +163,37 @@ jobs:
             try { Invoke-RestMethod -Uri 'http://127.0.0.1:18787/modules' | Out-Null } catch { $denied = $true }
             if (-not $denied) { throw 'the API answered without a token' }
             $running = 0
-            for ($i = 0; $i -lt 20; $i++) {
+            for ($i = 0; $i -lt 40; $i++) {
               $modules = Invoke-RestMethod -Uri 'http://127.0.0.1:18787/modules' -Headers $headers
               $running = @($modules | Where-Object { $_.state -eq 'running' }).Count
-              if ($running -eq 2) { break }
+              if ($running -eq 4) { break }
               Start-Sleep -Milliseconds 500
             }
             $modules | ConvertTo-Json -Depth 4
-            if ($running -ne 2) { throw "expected 2 running modules, got $running" }
+            if ($running -ne 4) { throw "expected 4 running modules, got $running" }
+            $ids = @($modules | ForEach-Object { $_.id } | Sort-Object)
+            $expected = @('antivirus', 'log_hunter', 'proc_scanner', 'vuln_scanner')
+            if (($ids -join ',') -ne ($expected -join ',')) { throw "unexpected modules: $($ids -join ',')" }
+
+            function Invoke-Module($module, $name, $moduleArgs) {
+              $body = @{ name = $name; args = $moduleArgs } | ConvertTo-Json -Depth 6
+              return Invoke-RestMethod -Method Post -Uri "http://127.0.0.1:18787/modules/$module/command" -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 60
+            }
+            $clean = Join-Path $scan 'clean.txt'
+            Set-Content -Path $clean -Value 'hello'
+            $r = Invoke-Module 'antivirus' 'scan.file' @{ paths = @($clean) }
+            if (-not $r.ok) { throw "antivirus scan.file failed: $($r.error)" }
+            $r = Invoke-Module 'proc_scanner' 'system.audit' @{ signatures = $false }
+            if (-not $r.ok) { throw "proc_scanner system.audit failed: $($r.error)" }
+            Start-Sleep -Seconds 1
+            $recent = Invoke-RestMethod -Uri 'http://127.0.0.1:18787/events/recent?limit=500' -Headers $headers | ConvertTo-Json -Depth 8
+            foreach ($topic in 'antivirus.scan', 'proc_scanner.report') {
+              if ($recent -notmatch [regex]::Escape($topic)) { throw "no event $topic in the history" }
+            }
           } finally {
             Get-Content $out, $err -ErrorAction SilentlyContinue
             Stop-Process -Id $p.Id -Force -ErrorAction SilentlyContinue
-            Get-Process orchestrator, log-hunter, vuln-scanner -ErrorAction SilentlyContinue | Stop-Process -Force
+            Get-Process orchestrator, log-hunter, vuln-scanner, avscan-module, proc-scanner -ErrorAction SilentlyContinue | Stop-Process -Force
           }
       - name: Zip the folder
         shell: pwsh

@@ -3,6 +3,8 @@
 //! Expected layout next to the launcher (`.exe` suffix on Windows):
 //!   bin/orchestrator, bin/log-hunter, bin/vuln-scanner
 //!   manifests/log_hunter.json, manifests/vuln_scanner.json
+//! Optional C++ modules, started only when both of their files are present:
+//!   bin/avscan-module, bin/proc-scanner, manifests/antivirus.json, manifests/proc_scanner.json
 //!
 //! State (token, generated config, log) lives in the data folder, never next to the
 //! executable. The token is never put on a command line or into a URL: the orchestrator gets
@@ -35,22 +37,40 @@ const USAGE: &str = "usage: avscan-launcher [options]
   --check          verify the package and the settings, then exit
   --help           show this text";
 
-const CONFIG_TEMPLATE: &str = r#"{
-  "listen": "127.0.0.1:@PORT@",
-  "modules": [
-    {
-      "manifest": @LOG_MANIFEST@,
-      "binary": @LOG_BINARY@,
-      "config": { "paths": [], "command_roots": [@ROOTS@] }
-    },
-    {
-      "manifest": @VULN_MANIFEST@,
-      "binary": @VULN_BINARY@,
-      "config": { "command_roots": [@ROOTS@] }
-    }
-  ]
+/// A module of the package. `config` is the module config; `@ROOTS@` stands for the scan folders.
+struct ModuleSpec {
+    id: &'static str,
+    binary: &'static str,
+    config: &'static str,
+    optional: bool,
 }
-"#;
+
+static MODULES: [ModuleSpec; 4] = [
+    ModuleSpec {
+        id: "log_hunter",
+        binary: "log-hunter",
+        config: r#"{ "paths": [], "command_roots": [@ROOTS@] }"#,
+        optional: false,
+    },
+    ModuleSpec {
+        id: "vuln_scanner",
+        binary: "vuln-scanner",
+        config: r#"{ "command_roots": [@ROOTS@] }"#,
+        optional: false,
+    },
+    ModuleSpec {
+        id: "antivirus",
+        binary: "avscan-module",
+        config: r#"{ "command_roots": [@ROOTS@] }"#,
+        optional: true,
+    },
+    ModuleSpec {
+        id: "proc_scanner",
+        binary: "proc-scanner",
+        config: "{}",
+        optional: true,
+    },
+];
 
 #[derive(Debug, Default, PartialEq)]
 struct Options {
@@ -100,39 +120,70 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
     Ok(options)
 }
 
+/// The files of one module inside the package.
+struct ModuleFiles {
+    spec: &'static ModuleSpec,
+    binary: PathBuf,
+    manifest: PathBuf,
+}
+
+impl ModuleFiles {
+    fn present(&self) -> bool {
+        self.binary.is_file() && self.manifest.is_file()
+    }
+}
+
 /// Files the launcher needs next to itself.
 struct Layout {
     orchestrator: PathBuf,
-    log_hunter: PathBuf,
-    vuln_scanner: PathBuf,
-    log_manifest: PathBuf,
-    vuln_manifest: PathBuf,
+    modules: Vec<ModuleFiles>,
 }
 
 impl Layout {
     fn new(app_dir: &Path) -> Self {
         let bin = app_dir.join("bin");
         let manifests = app_dir.join("manifests");
+        let modules = MODULES
+            .iter()
+            .map(|spec| ModuleFiles {
+                spec,
+                binary: bin.join(format!("{}{EXE}", spec.binary)),
+                manifest: manifests.join(format!("{}.json", spec.id)),
+            })
+            .collect();
         Self {
             orchestrator: bin.join(format!("orchestrator{EXE}")),
-            log_hunter: bin.join(format!("log-hunter{EXE}")),
-            vuln_scanner: bin.join(format!("vuln-scanner{EXE}")),
-            log_manifest: manifests.join("log_hunter.json"),
-            vuln_manifest: manifests.join("vuln_scanner.json"),
+            modules,
         }
     }
 
+    /// Files that must exist: the orchestrator and every required module.
     fn missing(&self) -> Vec<&Path> {
-        let all = [
-            &self.orchestrator,
-            &self.log_hunter,
-            &self.vuln_scanner,
-            &self.log_manifest,
-            &self.vuln_manifest,
-        ];
+        let mut all = vec![&self.orchestrator];
+        for module in self.modules.iter().filter(|m| !m.spec.optional) {
+            all.push(&module.binary);
+            all.push(&module.manifest);
+        }
         all.into_iter()
             .filter(|path| !path.is_file())
             .map(PathBuf::as_path)
+            .collect()
+    }
+
+    /// Modules to start: the required ones, and the optional ones that are in the package.
+    fn active(&self) -> Vec<&ModuleFiles> {
+        self.modules
+            .iter()
+            .filter(|m| !m.spec.optional || m.present())
+            .collect()
+    }
+
+    /// Optional modules that are not in the package.
+    fn skipped(&self) -> Vec<&'static str> {
+        self.modules
+            .iter()
+            .filter(|m| m.spec.optional && !m.present())
+            .map(|m| m.spec.id)
             .collect()
     }
 }
@@ -267,15 +318,27 @@ fn json_path(path: &Path) -> String {
     json_string(&path.to_string_lossy().replace('\\', "/"))
 }
 
+fn module_config(files: &ModuleFiles, roots_json: &str) -> String {
+    format!(
+        "    {{\n      \"manifest\": {},\n      \"binary\": {},\n      \"config\": {}\n    }}",
+        json_path(&files.manifest),
+        json_path(&files.binary),
+        files.spec.config.replace("@ROOTS@", roots_json)
+    )
+}
+
 fn build_config(layout: &Layout, port: u16, roots: &[PathBuf]) -> String {
     let roots_json: Vec<String> = roots.iter().map(PathBuf::as_path).map(json_path).collect();
-    CONFIG_TEMPLATE
-        .replace("@PORT@", &port.to_string())
-        .replace("@LOG_MANIFEST@", &json_path(&layout.log_manifest))
-        .replace("@LOG_BINARY@", &json_path(&layout.log_hunter))
-        .replace("@VULN_MANIFEST@", &json_path(&layout.vuln_manifest))
-        .replace("@VULN_BINARY@", &json_path(&layout.vuln_scanner))
-        .replace("@ROOTS@", &roots_json.join(", "))
+    let roots_json = roots_json.join(", ");
+    let modules: Vec<String> = layout
+        .active()
+        .into_iter()
+        .map(|files| module_config(files, &roots_json))
+        .collect();
+    format!(
+        "{{\n  \"listen\": \"127.0.0.1:{port}\",\n  \"modules\": [\n{}\n  ]\n}}\n",
+        modules.join(",\n")
+    )
 }
 
 fn panel_url(port: u16) -> String {
@@ -439,12 +502,17 @@ fn run(options: &Options) -> Result<bool, String> {
     let config_path = data.join("orchestrator.json");
     fs::write(&config_path, build_config(&layout, port, &roots))
         .map_err(|e| format!("cannot write {}: {e}", config_path.display()))?;
+    let active: Vec<&str> = layout.active().iter().map(|m| m.spec.id).collect();
 
     if options.check {
         println!("package: ok ({})", app_dir.display());
         println!("data folder: {}", data.display());
         println!("config: {}", config_path.display());
         println!("port: {port}");
+        println!("modules: {}", active.join(", "));
+        for id in layout.skipped() {
+            println!("optional module not in the package: {id}");
+        }
         return Ok(true);
     }
 
@@ -456,6 +524,7 @@ fn run(options: &Options) -> Result<bool, String> {
         return Err(format!("{text}; see {}", log_path.display()));
     }
     announce(options, &panel_url(port), &token, &data);
+    println!("Modules: {}", active.join(", "));
     for root in &roots {
         println!("Scan folder: {}", root.display());
     }
@@ -568,15 +637,43 @@ mod tests {
     }
 
     #[test]
-    fn the_config_names_both_modules_and_the_port() {
+    fn the_config_names_the_required_modules_and_the_port() {
         let layout = Layout::new(Path::new("/opt/avscan"));
         let roots = [PathBuf::from("/data/scan")];
         let text = build_config(&layout, 8801, &roots);
         assert!(text.contains("\"listen\": \"127.0.0.1:8801\""));
         assert!(text.contains("/opt/avscan/bin/log-hunter"));
         assert!(text.contains("/opt/avscan/manifests/vuln_scanner.json"));
+        assert!(!text.contains("antivirus"));
+        assert_eq!(text.matches("\"manifest\"").count(), 2);
         assert_eq!(text.matches("\"/data/scan\"").count(), 2);
         assert!(!text.contains('@'));
+        assert_eq!(text.matches('{').count(), text.matches('}').count());
+    }
+
+    #[test]
+    fn optional_modules_join_when_their_files_exist() {
+        let dir = TempDir::new("optional");
+        let layout = Layout::new(dir.path());
+        assert_eq!(layout.active().len(), 2);
+        assert_eq!(layout.skipped(), ["antivirus", "proc_scanner"]);
+        fs::create_dir_all(dir.path().join("bin")).unwrap();
+        fs::create_dir_all(dir.path().join("manifests")).unwrap();
+        for module in layout
+            .modules
+            .iter()
+            .filter(|m| m.spec.id == "proc_scanner")
+        {
+            fs::write(&module.binary, b"x").unwrap();
+            fs::write(&module.manifest, b"{}").unwrap();
+        }
+        assert_eq!(layout.active().len(), 3);
+        assert_eq!(layout.skipped(), ["antivirus"]);
+        let roots = [PathBuf::from("/data/scan")];
+        let text = build_config(&layout, 8802, &roots);
+        assert!(text.contains("proc-scanner"));
+        assert!(text.contains("\"config\": {}"));
+        assert!(!text.contains("avscan-module"));
         assert_eq!(text.matches('{').count(), text.matches('}').count());
     }
 
