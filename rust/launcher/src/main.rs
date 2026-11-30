@@ -683,7 +683,14 @@ mod tests {
 
     #[test]
     fn bad_arguments_are_rejected() {
-        for bad in ["--bogus", "--port", "--port abc", "--port 80", "--root", "--av-root"] {
+        for bad in [
+            "--bogus",
+            "--port",
+            "--port abc",
+            "--port 80",
+            "--root",
+            "--av-root",
+        ] {
             let list = args(bad);
             assert!(parse_args(&list).is_err(), "{bad}");
         }
