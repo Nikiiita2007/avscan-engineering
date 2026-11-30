@@ -177,6 +177,19 @@ if(AV_HOST)
  add_executable(avhost_cli apps/host_main.cpp)
  target_link_libraries(avhost_cli PRIVATE avhost)
  set_target_properties(avhost_cli PROPERTIES OUTPUT_NAME avhost)
+
+ # Runtime for C++ modules of the Rust orchestrator (see docs/CPP_MODULES.md).
+ add_library(modkit INTERFACE)
+ target_include_directories(modkit INTERFACE libs/modkit)
+ target_link_libraries(modkit INTERFACE avhost Threads::Threads)
+ add_executable(modkit_tests tests/modkit_test.cpp)
+ target_link_libraries(modkit_tests PRIVATE modkit)
+ add_test(NAME modkit COMMAND modkit_tests)
+ if(AV_CAPI)
+  add_executable(avscan_module apps/avscan_module.cpp)
+  target_link_libraries(avscan_module PRIVATE modkit avscan_capi)
+  set_target_properties(avscan_module PROPERTIES OUTPUT_NAME avscan-module)
+ endif()
 endif()
 
 # HTTP item server (variant 10: std::async + counting_semaphore + shared_mutex). Linux only (epoll).
