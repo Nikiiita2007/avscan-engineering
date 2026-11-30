@@ -659,7 +659,11 @@ mod tests {
         assert_eq!(layout.skipped(), ["antivirus", "proc_scanner"]);
         fs::create_dir_all(dir.path().join("bin")).unwrap();
         fs::create_dir_all(dir.path().join("manifests")).unwrap();
-        for module in layout.modules.iter().filter(|m| m.spec.id == "proc_scanner") {
+        for module in layout
+            .modules
+            .iter()
+            .filter(|m| m.spec.id == "proc_scanner")
+        {
             fs::write(&module.binary, b"x").unwrap();
             fs::write(&module.manifest, b"{}").unwrap();
         }
