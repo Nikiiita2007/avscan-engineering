@@ -463,22 +463,29 @@ fn copy_to_clipboard(text: &str) -> bool {
     child.wait().is_ok_and(|status| status.success())
 }
 
+/// Opens the page in the default browser. On Windows the launcher runs with administrator rights, so
+/// the page is opened through Explorer, which starts the browser in the normal user session.
 fn open_browser(url: &str) -> bool {
     let mut command = if cfg!(windows) {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "", url]);
+        let mut command = Command::new("explorer.exe");
+        command.arg(url);
         command
     } else {
         let mut command = Command::new("xdg-open");
         command.arg(url);
         command
     };
-    command
+    let status = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .status();
+    // explorer.exe returns a non-zero code even when the page opens, so only the start counts there.
+    if cfg!(windows) {
+        status.is_ok()
+    } else {
+        status.is_ok_and(|status| status.success())
+    }
 }
 
 fn announce(options: &Options, url: &str, token: &str, data: &Path) {
