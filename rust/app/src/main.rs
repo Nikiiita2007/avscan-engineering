@@ -7,6 +7,7 @@ mod events;
 mod findings;
 mod form;
 mod text;
+mod tray;
 mod worker;
 
 use eframe::egui;
@@ -21,9 +22,15 @@ fn main() -> eframe::Result {
         Err(_) => return Ok(()),
     };
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let icon = egui::IconData {
+        rgba: tray::icon_rgba(32),
+        width: 32,
+        height: 32,
+    };
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([900.0, 600.0])
-        .with_title("AVScan");
+        .with_title("AVScan")
+        .with_icon(icon);
     let native = eframe::NativeOptions {
         viewport,
         ..Default::default()
