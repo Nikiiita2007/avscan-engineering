@@ -1,0 +1,15 @@
+{
+  "id": "proc_scanner",
+  "name": "AVScan process and autorun scanner",
+  "version": "0.1.0",
+  "api_version": 1,
+  "description": "Read-only audit of running processes and autorun entries (Run keys and Startup folders).",
+  "entry": { "exe": "proc-scanner.exe" },
+  "capabilities": ["proc.scan", "autorun.scan", "system.audit"],
+  "permissions": ["fs.read"],
+  "events": {
+    "publishes": ["proc_scanner.finding", "proc_scanner.report"]
+  },
+  "restart": { "policy": "on_failure", "max_restarts": 3 },
+  "config": { "db": "db/signatures.db", "threads": 2 }
+}
