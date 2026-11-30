@@ -99,6 +99,7 @@ class Runtime {
 public:
     using StartFn = std::function<bool(const json::Value&, std::string&)>;
     using CommandFn = std::function<Outcome(const json::Value&)>;
+    using StopFn = std::function<void()>;
 
     Runtime(std::string id, std::string version, std::istream& in, std::ostream& out)
         : id_(std::move(id)), version_(std::move(version)), in_(in), out_(out) {}
@@ -106,6 +107,8 @@ public:
     Runtime& operator=(const Runtime&) = delete;
 
     void onStart(StartFn fn) { start_ = std::move(fn); }
+    // Called once before the module exits (stop, end of input or a failed start). Background work must end here.
+    void onStop(StopFn fn) { stop_ = std::move(fn); }
     // The command name must be a capability of the manifest.
     void command(const std::string& name, CommandFn fn) { commands_[name] = std::move(fn); }
 
@@ -137,19 +140,19 @@ public:
             std::string err;
             const Read r = readFrame(m, err);
             if (r == Read::Eof) {
-                drain();
+                shutdown();
                 return 0;
             }
             if (r == Read::Bad) {
                 error("bad frame: " + err);
-                drain();
+                shutdown();
                 return 1;
             }
             if (m.type == "hello") {
                 hello();
             } else if (m.type == "start") {
                 if (!handleStart(m)) {
-                    drain();
+                    shutdown();
                     return 1;
                 }
             } else if (m.type == "ping") {
@@ -160,7 +163,7 @@ public:
             } else if (m.type == "command") {
                 handleCommand(m);
             } else if (m.type == "stop") {
-                drain();
+                shutdown();
                 Message done;
                 done.type = "stopped";
                 send(std::move(done));
@@ -295,7 +298,13 @@ private:
         threads_.push_back(std::move(worker));
     }
 
-    // Waits for running commands, so that every result is sent before "stopped".
+    // Ends background work (the stop hook) and waits for running commands, so that every result is
+    // sent before "stopped".
+    void shutdown() {
+        if (stop_) stop_();
+        drain();
+    }
+
     void drain() {
         std::vector<std::thread> finished;
         {
@@ -310,6 +319,7 @@ private:
     std::istream& in_;
     std::ostream& out_;
     StartFn start_;
+    StopFn stop_;
     std::map<std::string, CommandFn> commands_;
     std::size_t maxWorkers_ = 2;
     bool started_ = false;

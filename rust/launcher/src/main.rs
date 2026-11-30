@@ -29,6 +29,7 @@ const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
 
 const USAGE: &str = "usage: avscan-launcher [options]
   --root DIR       folder the modules may scan (repeatable; default: AVScan-Scan in your profile)
+  --av-root DIR    extra folder that only the antivirus may scan (repeatable; for a full scan)
   --port N         HTTP port (default: the first free port from 8787)
   --data-dir DIR   token, generated config and log (default: %APPDATA%\\AVScan)
   --app-dir DIR    folder with bin and manifests (default: next to the launcher)
@@ -38,11 +39,13 @@ const USAGE: &str = "usage: avscan-launcher [options]
   --help           show this text";
 
 /// A module of the package. `config` is the module config; `@ROOTS@` stands for the scan folders.
+/// A `wide` module also gets the folders of `--av-root`.
 struct ModuleSpec {
     id: &'static str,
     binary: &'static str,
     config: &'static str,
     optional: bool,
+    wide: bool,
 }
 
 static MODULES: [ModuleSpec; 4] = [
@@ -51,24 +54,28 @@ static MODULES: [ModuleSpec; 4] = [
         binary: "log-hunter",
         config: r#"{ "paths": [], "command_roots": [@ROOTS@] }"#,
         optional: false,
+        wide: false,
     },
     ModuleSpec {
         id: "vuln_scanner",
         binary: "vuln-scanner",
         config: r#"{ "command_roots": [@ROOTS@] }"#,
         optional: false,
+        wide: false,
     },
     ModuleSpec {
         id: "antivirus",
         binary: "avscan-module",
         config: r#"{ "command_roots": [@ROOTS@] }"#,
         optional: true,
+        wide: true,
     },
     ModuleSpec {
         id: "proc_scanner",
         binary: "proc-scanner",
         config: "{}",
         optional: true,
+        wide: false,
     },
 ];
 
@@ -78,6 +85,7 @@ struct Options {
     data_dir: Option<PathBuf>,
     port: Option<u16>,
     roots: Vec<PathBuf>,
+    av_roots: Vec<PathBuf>,
     no_browser: bool,
     no_clipboard: bool,
     check: bool,
@@ -108,6 +116,9 @@ fn parse_args(args: &[String]) -> Result<Options, String> {
             "--data-dir" => options.data_dir = Some(PathBuf::from(take_value(&mut iter, arg)?)),
             "--root" => options
                 .roots
+                .push(PathBuf::from(take_value(&mut iter, arg)?)),
+            "--av-root" => options
+                .av_roots
                 .push(PathBuf::from(take_value(&mut iter, arg)?)),
             "--port" => options.port = Some(parse_port(&take_value(&mut iter, arg)?)?),
             "--no-browser" => options.no_browser = true,
@@ -241,6 +252,19 @@ fn scan_roots(options: &Options) -> Result<Vec<PathBuf>, String> {
     Ok(roots)
 }
 
+/// The extra folders of `--av-root` must exist.
+fn check_av_roots(roots: &[PathBuf]) -> Result<(), String> {
+    for root in roots {
+        if !root.is_dir() {
+            return Err(format!(
+                "the antivirus folder does not exist: {}",
+                root.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -318,6 +342,11 @@ fn json_path(path: &Path) -> String {
     json_string(&path.to_string_lossy().replace('\\', "/"))
 }
 
+fn join_paths(paths: &[PathBuf]) -> String {
+    let items: Vec<String> = paths.iter().map(PathBuf::as_path).map(json_path).collect();
+    items.join(", ")
+}
+
 fn module_config(files: &ModuleFiles, roots_json: &str) -> String {
     format!(
         "    {{\n      \"manifest\": {},\n      \"binary\": {},\n      \"config\": {}\n    }}",
@@ -327,13 +356,21 @@ fn module_config(files: &ModuleFiles, roots_json: &str) -> String {
     )
 }
 
-fn build_config(layout: &Layout, port: u16, roots: &[PathBuf]) -> String {
-    let roots_json: Vec<String> = roots.iter().map(PathBuf::as_path).map(json_path).collect();
-    let roots_json = roots_json.join(", ");
+fn build_config(layout: &Layout, port: u16, roots: &[PathBuf], av_roots: &[PathBuf]) -> String {
+    let roots_json = join_paths(roots);
+    let all_roots: Vec<PathBuf> = roots.iter().chain(av_roots).cloned().collect();
+    let wide_json = join_paths(&all_roots);
     let modules: Vec<String> = layout
         .active()
         .into_iter()
-        .map(|files| module_config(files, &roots_json))
+        .map(|files| {
+            let list = if files.spec.wide {
+                &wide_json
+            } else {
+                &roots_json
+            };
+            module_config(files, list)
+        })
         .collect();
     format!(
         "{{\n  \"listen\": \"127.0.0.1:{port}\",\n  \"modules\": [\n{}\n  ]\n}}\n",
@@ -426,22 +463,29 @@ fn copy_to_clipboard(text: &str) -> bool {
     child.wait().is_ok_and(|status| status.success())
 }
 
+/// Opens the page in the default browser. On Windows the launcher runs with administrator rights, so
+/// the page is opened through Explorer, which starts the browser in the normal user session.
 fn open_browser(url: &str) -> bool {
     let mut command = if cfg!(windows) {
-        let mut command = Command::new("cmd");
-        command.args(["/C", "start", "", url]);
+        let mut command = Command::new("explorer.exe");
+        command.arg(url);
         command
     } else {
         let mut command = Command::new("xdg-open");
         command.arg(url);
         command
     };
-    command
+    let status = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
+        .status();
+    // explorer.exe returns a non-zero code even when the page opens, so only the start counts there.
+    if cfg!(windows) {
+        status.is_ok()
+    } else {
+        status.is_ok_and(|status| status.success())
+    }
 }
 
 fn announce(options: &Options, url: &str, token: &str, data: &Path) {
@@ -498,9 +542,11 @@ fn run(options: &Options) -> Result<bool, String> {
     }
 
     let roots = scan_roots(options)?;
+    check_av_roots(&options.av_roots)?;
     let port = pick_port(options.port)?;
     let config_path = data.join("orchestrator.json");
-    fs::write(&config_path, build_config(&layout, port, &roots))
+    let config = build_config(&layout, port, &roots, &options.av_roots);
+    fs::write(&config_path, config)
         .map_err(|e| format!("cannot write {}: {e}", config_path.display()))?;
     let active: Vec<&str> = layout.active().iter().map(|m| m.spec.id).collect();
 
@@ -510,6 +556,9 @@ fn run(options: &Options) -> Result<bool, String> {
         println!("config: {}", config_path.display());
         println!("port: {port}");
         println!("modules: {}", active.join(", "));
+        for root in &options.av_roots {
+            println!("antivirus folder: {}", root.display());
+        }
         for id in layout.skipped() {
             println!("optional module not in the package: {id}");
         }
@@ -527,6 +576,9 @@ fn run(options: &Options) -> Result<bool, String> {
     println!("Modules: {}", active.join(", "));
     for root in &roots {
         println!("Scan folder: {}", root.display());
+    }
+    for root in &options.av_roots {
+        println!("Antivirus folder: {}", root.display());
     }
     println!("Press Ctrl+C or close this window to stop AVScan.");
     watch(&mut child)
@@ -599,13 +651,25 @@ mod tests {
         text.split_whitespace().map(String::from).collect()
     }
 
+    fn install(layout: &Layout, id: &str) {
+        fs::create_dir_all(layout.orchestrator.parent().unwrap()).unwrap();
+        for module in &layout.modules {
+            if module.spec.id == id {
+                fs::create_dir_all(module.manifest.parent().unwrap()).unwrap();
+                fs::write(&module.binary, b"x").unwrap();
+                fs::write(&module.manifest, b"{}").unwrap();
+            }
+        }
+    }
+
     #[test]
     fn values_are_parsed() {
-        let list = args("--app-dir a --data-dir d --root r1 --root r2 --port 9000");
+        let list = args("--app-dir a --data-dir d --root r1 --root r2 --av-root v1 --port 9000");
         let options = parse_args(&list).unwrap();
         assert_eq!(options.app_dir, Some(PathBuf::from("a")));
         assert_eq!(options.data_dir, Some(PathBuf::from("d")));
         assert_eq!(options.roots, [PathBuf::from("r1"), PathBuf::from("r2")]);
+        assert_eq!(options.av_roots, [PathBuf::from("v1")]);
         assert_eq!(options.port, Some(9000));
     }
 
@@ -619,7 +683,14 @@ mod tests {
 
     #[test]
     fn bad_arguments_are_rejected() {
-        for bad in ["--bogus", "--port", "--port abc", "--port 80", "--root"] {
+        for bad in [
+            "--bogus",
+            "--port",
+            "--port abc",
+            "--port 80",
+            "--root",
+            "--av-root",
+        ] {
             let list = args(bad);
             assert!(parse_args(&list).is_err(), "{bad}");
         }
@@ -640,7 +711,7 @@ mod tests {
     fn the_config_names_the_required_modules_and_the_port() {
         let layout = Layout::new(Path::new("/opt/avscan"));
         let roots = [PathBuf::from("/data/scan")];
-        let text = build_config(&layout, 8801, &roots);
+        let text = build_config(&layout, 8801, &roots, &[]);
         assert!(text.contains("\"listen\": \"127.0.0.1:8801\""));
         assert!(text.contains("/opt/avscan/bin/log-hunter"));
         assert!(text.contains("/opt/avscan/manifests/vuln_scanner.json"));
@@ -657,24 +728,35 @@ mod tests {
         let layout = Layout::new(dir.path());
         assert_eq!(layout.active().len(), 2);
         assert_eq!(layout.skipped(), ["antivirus", "proc_scanner"]);
-        fs::create_dir_all(dir.path().join("bin")).unwrap();
-        fs::create_dir_all(dir.path().join("manifests")).unwrap();
-        for module in layout
-            .modules
-            .iter()
-            .filter(|m| m.spec.id == "proc_scanner")
-        {
-            fs::write(&module.binary, b"x").unwrap();
-            fs::write(&module.manifest, b"{}").unwrap();
-        }
+        install(&layout, "proc_scanner");
         assert_eq!(layout.active().len(), 3);
         assert_eq!(layout.skipped(), ["antivirus"]);
         let roots = [PathBuf::from("/data/scan")];
-        let text = build_config(&layout, 8802, &roots);
+        let text = build_config(&layout, 8802, &roots, &[]);
         assert!(text.contains("proc-scanner"));
         assert!(text.contains("\"config\": {}"));
         assert!(!text.contains("avscan-module"));
         assert_eq!(text.matches('{').count(), text.matches('}').count());
+    }
+
+    #[test]
+    fn extra_antivirus_roots_go_only_to_the_antivirus() {
+        let dir = TempDir::new("wide");
+        let layout = Layout::new(dir.path());
+        install(&layout, "antivirus");
+        let roots = [PathBuf::from("/data/scan")];
+        let wide = [PathBuf::from("/data/disk")];
+        let text = build_config(&layout, 8803, &roots, &wide);
+        assert_eq!(text.matches("\"/data/disk\"").count(), 1);
+        assert_eq!(text.matches("\"/data/scan\"").count(), 3);
+        assert_eq!(text.matches('{').count(), text.matches('}').count());
+    }
+
+    #[test]
+    fn missing_av_roots_are_rejected() {
+        let dir = TempDir::new("avroots");
+        assert!(check_av_roots(&[dir.path().to_path_buf()]).is_ok());
+        assert!(check_av_roots(&[dir.path().join("nope")]).is_err());
     }
 
     #[test]
