@@ -157,9 +157,16 @@ impl App {
             return String::new();
         };
         if summary.attached {
-            return format!("Подключено к уже работающему AVScan, порт {}.", summary.port);
+            return format!(
+                "Подключено к уже работающему AVScan, порт {}.",
+                summary.port
+            );
         }
-        format!("Работает, порт {}. Модули: {}.", summary.port, summary.modules.join(", "))
+        format!(
+            "Работает, порт {}. Модули: {}.",
+            summary.port,
+            summary.modules.join(", ")
+        )
     }
 
     fn draw_status(&self, ui: &mut egui::Ui) -> Option<Action> {
@@ -199,7 +206,8 @@ impl App {
         }
         let grid = egui::Grid::new("modules").striped(true);
         grid.show(ui, |ui| {
-            for label in ["Модуль", "Состояние", "Команды", "Ошибка", ""] {
+            for label in ["Модуль", "Состояние", "Команды", "Ошибка", ""]
+            {
                 ui.strong(label);
             }
             ui.end_row();

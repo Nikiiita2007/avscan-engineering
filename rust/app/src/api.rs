@@ -52,7 +52,10 @@ impl Api {
 
 fn parse_module(item: &Value) -> Option<ModuleRow> {
     let id = item.get("id")?.as_str()?.to_string();
-    let state = item.get("state").and_then(Value::as_str).unwrap_or("unknown");
+    let state = item
+        .get("state")
+        .and_then(Value::as_str)
+        .unwrap_or("unknown");
     let error = item.get("error").and_then(Value::as_str);
     let mut commands = Vec::new();
     if let Some(list) = item.get("capabilities").and_then(Value::as_array) {
