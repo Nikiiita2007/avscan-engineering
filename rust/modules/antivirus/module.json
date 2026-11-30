@@ -1,0 +1,15 @@
+{
+  "id": "antivirus",
+  "name": "AVScan antivirus",
+  "version": "0.4.0",
+  "api_version": 1,
+  "description": "Signature scanner over avscan_capi: scans files and folders inside command_roots.",
+  "entry": { "exe": "avscan-module.exe" },
+  "capabilities": ["scan.file"],
+  "permissions": ["fs.read"],
+  "events": {
+    "publishes": ["antivirus.scan", "antivirus.threat", "antivirus.log"]
+  },
+  "restart": { "policy": "on_failure", "max_restarts": 3 },
+  "config": { "db": "db/signatures.db", "threads": 2, "command_roots": [] }
+}
