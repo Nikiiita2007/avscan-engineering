@@ -3,6 +3,10 @@
 
 mod api;
 mod app;
+mod events;
+mod findings;
+mod form;
+mod text;
 mod worker;
 
 use eframe::egui;
