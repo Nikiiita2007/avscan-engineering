@@ -1,11 +1,16 @@
 // avscan-module: the AVScan signature scanner as a module of the Rust orchestrator (stdin/stdout protocol).
-// Command scan.file reads files only inside config.command_roots. Never write to stdout except protocol frames.
+// scan.file reads files only inside config.command_roots and answers when it is done. scan.full scans the
+// whole of command_roots in the background and reports progress by events; scan.stop ends it.
+// Never write to stdout except protocol frames.
 #include "avscan.h"
 #include "modkit.hpp"
 
+#include <atomic>
+#include <chrono>
 #include <iostream>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -46,6 +51,9 @@ const char* statusName(avscan_status s) {
 class AntivirusModule {
 public:
     AntivirusModule(av::modkit::Runtime& rt, fs::path exeDir) : rt_(rt), exeDir_(std::move(exeDir)) {}
+    AntivirusModule(const AntivirusModule&) = delete;
+    AntivirusModule& operator=(const AntivirusModule&) = delete;
+    ~AntivirusModule() { shutdown(); }
 
     bool start(const json::Value& config, std::string& error) {
         const std::string db = config.getString("db", "db/signatures.db");
@@ -117,25 +125,146 @@ public:
             if (status == AVSCAN_STATUS_ERROR) ++errors;
             if (status == AVSCAN_STATUS_INFECTED || status == AVSCAN_STATUS_SUSPICIOUS) {
                 ++flagged;
-                const bool infected = status == AVSCAN_STATUS_INFECTED;
-                std::string rule = "avscan.score";
-                if (avscan_result_detection_count(result.get()) > 0) rule = text(avscan_result_detection_name(result.get(), 0));
-                std::string message = text(avscan_result_message(result.get()));
-                if (message.empty()) message = std::string("AVScan: ") + statusName(status);
-                data.set("severity", json::Value::string(infected ? "critical" : "medium"));
-                data.set("rule", json::Value::string(rule));
-                data.set("message", json::Value::string(message));
-                rt_.event("antivirus.threat", std::move(data));
+                publishThreat(std::move(data), result.get(), status);
             }
         }
         std::string summary = "scanned " + std::to_string(files.size()) + " files, flagged " + std::to_string(flagged) +
                               ", errors " + std::to_string(errors);
-        if (truncated) summary += " (stopped at the limit of " + std::to_string(kMaxFiles) + " files)";
+        if (truncated) summary += " (stopped at the limit of " + std::to_string(kMaxFiles) + " files; use scan.full for more)";
         rt_.log(summary);
         return Outcome{};
     }
 
+    // Starts a scan of the given folders (default: all command_roots) in the background and returns at once.
+    Outcome startFull(const json::Value& args) {
+        if (!engine_) return Outcome{false, "the module is not started"};
+        std::vector<fs::path> targets;
+        if (const json::Value* list = args.find("paths"); list && list->isArray()) {
+            for (const auto& item : list->items) {
+                if (!item.isString() || item.s.empty()) continue;
+                const auto resolved = av::modkit::resolvePath(item.s);
+                if (!resolved) return Outcome{false, item.s + " is not a valid absolute path"};
+                if (!av::modkit::insideRoots(*resolved, roots_)) return Outcome{false, item.s + " is outside command_roots"};
+                targets.push_back(*resolved);
+            }
+        }
+        if (targets.empty()) targets = roots_;
+        if (targets.empty()) return Outcome{false, "command_roots is empty: nothing to scan"};
+        std::lock_guard<std::mutex> lock(fullMutex_);
+        if (fullRunning_) return Outcome{false, "a full scan is already running"};
+        joinFull();
+        cancel_ = false;
+        fullRunning_ = true;
+        fullThread_ = std::thread([this, targets]() { runFull(targets); });
+        return Outcome{};
+    }
+
+    Outcome stopFull(const json::Value&) {
+        if (!fullRunning_) return Outcome{false, "no full scan is running"};
+        cancel_ = true;
+        return Outcome{};
+    }
+
+    // Ends a running full scan and waits for its thread.
+    void shutdown() {
+        cancel_ = true;
+        std::lock_guard<std::mutex> lock(fullMutex_);
+        joinFull();
+    }
+
 private:
+    void joinFull() {
+        if (fullThread_.joinable()) fullThread_.join();
+    }
+
+    void runFull(const std::vector<fs::path>& targets) {
+        try {
+            runFullImpl(targets);
+        } catch (const std::exception& e) {
+            rt_.log(std::string("full scan failed: ") + e.what());
+        } catch (...) {
+            rt_.log("full scan failed");
+        }
+        fullRunning_ = false;
+    }
+
+    void runFullImpl(const std::vector<fs::path>& targets) {
+        using clock = std::chrono::steady_clock;
+        const auto began = clock::now();
+        auto lastReport = began;
+        std::size_t scanned = 0, flagged = 0, errors = 0;
+
+        auto report = [&](const char* topic, const char* state) {
+            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(clock::now() - began).count();
+            json::Value d = json::Value::object();
+            d.set("state", json::Value::string(state));
+            d.set("scanned", json::Value::integer(static_cast<long long>(scanned)));
+            d.set("flagged", json::Value::integer(static_cast<long long>(flagged)));
+            d.set("errors", json::Value::integer(static_cast<long long>(errors)));
+            d.set("seconds", json::Value::integer(static_cast<long long>(seconds)));
+            rt_.event(topic, std::move(d));
+        };
+
+        auto scanOne = [&](const fs::path& file) {
+            const std::string path = av::modkit::toUtf8(file);
+            avscan_result* raw = nullptr;
+            const int rc = avscan_scan_path(engine_.get(), path.c_str(), &raw);
+            ResultPtr result(raw);
+            ++scanned;
+            if (rc != AVSCAN_OK || !result) {
+                ++errors;
+                return;
+            }
+            const avscan_status status = avscan_result_status(result.get());
+            if (status == AVSCAN_STATUS_ERROR) {
+                ++errors;
+            } else if (status == AVSCAN_STATUS_INFECTED || status == AVSCAN_STATUS_SUSPICIOUS) {
+                ++flagged;
+                publishThreat(describe(path, result.get()), result.get(), status);
+            }
+        };
+
+        rt_.log("full scan started");
+        report("antivirus.progress", "running");
+        for (const auto& target : targets) {
+            if (cancel_) break;
+            std::error_code ec;
+            if (!fs::is_directory(target, ec)) {
+                scanOne(target);
+                continue;
+            }
+            fs::recursive_directory_iterator it(target, fs::directory_options::skip_permission_denied, ec);
+            const fs::recursive_directory_iterator end;
+            for (; !ec && it != end && !cancel_; it.increment(ec)) {
+                std::error_code entryEc;
+                if (it->is_symlink(entryEc) || !it->is_regular_file(entryEc)) continue;
+                scanOne(it->path());
+                if (clock::now() - lastReport >= std::chrono::seconds(2)) {
+                    report("antivirus.progress", "running");
+                    lastReport = clock::now();
+                }
+            }
+            if (ec) rt_.log("full scan: cannot continue in " + av::modkit::toUtf8(target) + ": " + ec.message());
+        }
+        const char* state = cancel_ ? "stopped" : "finished";
+        report("antivirus.scan_done", state);
+        rt_.log(std::string("full scan ") + state + ": " + std::to_string(scanned) + " files, flagged " + std::to_string(flagged) +
+                ", errors " + std::to_string(errors));
+    }
+
+    // Adds severity, rule and message, so that the panel shows the finding.
+    void publishThreat(json::Value data, const avscan_result* r, avscan_status status) {
+        const bool infected = status == AVSCAN_STATUS_INFECTED;
+        std::string rule = "avscan.score";
+        if (avscan_result_detection_count(r) > 0) rule = text(avscan_result_detection_name(r, 0));
+        std::string message = text(avscan_result_message(r));
+        if (message.empty()) message = std::string("AVScan: ") + statusName(status);
+        data.set("severity", json::Value::string(infected ? "critical" : "medium"));
+        data.set("rule", json::Value::string(rule));
+        data.set("message", json::Value::string(message));
+        rt_.event("antivirus.threat", std::move(data));
+    }
+
     fs::path findDb(const std::string& db) const {
         const fs::path want = av::modkit::fromUtf8(db);
         std::vector<fs::path> tries;
@@ -178,6 +307,10 @@ private:
     fs::path exeDir_;
     std::vector<fs::path> roots_;
     EnginePtr engine_;
+    std::mutex fullMutex_;
+    std::thread fullThread_;
+    std::atomic<bool> fullRunning_{false};
+    std::atomic<bool> cancel_{false};
 };
 
 } // namespace
@@ -196,6 +329,9 @@ int main(int argc, char** argv) {
     av::modkit::Runtime rt("antivirus", kVersion, std::cin, std::cout);
     AntivirusModule module(rt, exeDir);
     rt.onStart([&module](const json::Value& config, std::string& error) { return module.start(config, error); });
+    rt.onStop([&module]() { module.shutdown(); });
     rt.command("scan.file", [&module](const json::Value& args) { return module.scanFiles(args); });
+    rt.command("scan.full", [&module](const json::Value& args) { return module.startFull(args); });
+    rt.command("scan.stop", [&module](const json::Value& args) { return module.stopFull(args); });
     return rt.run();
 }
