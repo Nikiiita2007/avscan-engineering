@@ -1,0 +1,45 @@
+name: rust-app
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'rust/app/**'
+      - 'rust/launcher/**'
+      - '.github/workflows/rust-app.yml'
+  pull_request:
+    paths:
+      - 'rust/app/**'
+      - 'rust/launcher/**'
+      - '.github/workflows/rust-app.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    name: app (fmt, clippy, tests, build)
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rust/app
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: rust/app
+      - run: cargo fmt -- --check
+      - run: cargo clippy --all-targets -- -D warnings
+      - run: cargo test
+      - run: cargo build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: avscan-app-windows-x64
+          path: rust/app/target/release/avscan-app.exe

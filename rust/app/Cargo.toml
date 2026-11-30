@@ -1,0 +1,20 @@
+[package]
+name = "avscan-app"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Native AVScan window (egui)"
+
+# Not a member of the rust/ workspace: it has its own dependencies and lock file.
+[workspace]
+
+[dependencies]
+avscan-launcher = { path = "../launcher" }
+eframe = "0.37"
+serde_json = "1"
+ureq = { version = "3", default-features = false, features = ["json"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true
