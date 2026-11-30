@@ -1,6 +1,9 @@
 //! Calls of the orchestrator HTTP API (loopback only, bearer token).
 
-use serde_json::Value;
+use crate::events::{self, BusEvent};
+use crate::text;
+
+use serde_json::{json, Value};
 use std::time::Duration;
 use ureq::Agent;
 
@@ -13,32 +16,88 @@ pub struct ModuleRow {
     pub commands: Vec<String>,
 }
 
+#[derive(Clone)]
 pub struct Api {
     agent: Agent,
+    slow: Agent,
     base: String,
     auth: String,
 }
 
+fn agent_with(seconds: u64) -> Agent {
+    let config = Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(seconds)))
+        .build();
+    config.into()
+}
+
+/// What the user should read for a status code the API can answer with.
+pub fn status_text(code: u16) -> String {
+    match code {
+        401 => text::HTTP_401.to_string(),
+        403 => text::HTTP_403.to_string(),
+        404 => text::HTTP_404.to_string(),
+        409 => text::HTTP_409.to_string(),
+        429 => text::HTTP_429.to_string(),
+        502 => text::HTTP_502.to_string(),
+        504 => text::HTTP_504.to_string(),
+        other => format!("{}: {other}.", text::HTTP_OTHER),
+    }
+}
+
+fn describe(error: ureq::Error) -> String {
+    match error {
+        ureq::Error::StatusCode(code) => status_text(code),
+        other => other.to_string(),
+    }
+}
+
+/// `{"ok": true}` is a success; otherwise the text of `error` is shown as it is.
+pub fn parse_outcome(value: &Value) -> Result<(), String> {
+    if value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+        return Ok(());
+    }
+    let reason = value.get("error").and_then(Value::as_str);
+    Err(reason.unwrap_or(text::REFUSED).to_string())
+}
+
 impl Api {
     pub fn new(port: u16, token: &str) -> Self {
-        let config = Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(5)))
-            .build();
         Self {
-            agent: config.into(),
+            agent: agent_with(5),
+            slow: agent_with(35),
             base: format!("http://127.0.0.1:{port}"),
             auth: format!("Bearer {token}"),
         }
     }
 
-    pub fn modules(&self) -> Result<Vec<ModuleRow>, String> {
-        let url = format!("{}/modules", self.base);
+    pub fn base(&self) -> &str {
+        self.base.as_str()
+    }
+
+    pub fn auth(&self) -> &str {
+        self.auth.as_str()
+    }
+
+    fn fetch(&self, path: &str) -> Result<Value, String> {
+        let url = format!("{}{}", self.base, path);
         let request = self.agent.get(url.as_str());
         let request = request.header("Authorization", self.auth.as_str());
-        let mut response = request.call().map_err(|e| e.to_string())?;
+        let mut response = request.call().map_err(describe)?;
         let body = response.body_mut();
-        let value: Value = body.read_json().map_err(|e| e.to_string())?;
+        body.read_json().map_err(describe)
+    }
+
+    pub fn modules(&self) -> Result<Vec<ModuleRow>, String> {
+        let value = self.fetch("/modules")?;
         Ok(parse_modules(&value))
+    }
+
+    /// The last events of the bus (the orchestrator keeps up to 500), oldest first.
+    pub fn recent(&self, limit: u32) -> Result<Vec<BusEvent>, String> {
+        let path = format!("/events/recent?limit={limit}");
+        let value = self.fetch(path.as_str())?;
+        Ok(parse_events(&value))
     }
 
     /// `start` or `stop` for one module (`POST /modules/{id}/{action}`).
@@ -46,7 +105,18 @@ impl Api {
         let url = format!("{}/modules/{id}/{action}", self.base);
         let request = self.agent.post(url.as_str());
         let request = request.header("Authorization", self.auth.as_str());
-        request.send_empty().map(drop).map_err(|e| e.to_string())
+        request.send_empty().map(drop).map_err(describe)
+    }
+
+    /// Sends a command and waits for the answer of the module (the server waits up to 30 s).
+    pub fn command(&self, module: &str, name: &str, args: &Value) -> Result<(), String> {
+        let url = format!("{}/modules/{module}/command", self.base);
+        let request = self.slow.post(url.as_str());
+        let request = request.header("Authorization", self.auth.as_str());
+        let body = json!({ "name": name, "args": args });
+        let mut response = request.send_json(&body).map_err(describe)?;
+        let value: Value = response.body_mut().read_json().map_err(describe)?;
+        parse_outcome(&value)
     }
 }
 
@@ -79,10 +149,17 @@ pub fn parse_modules(value: &Value) -> Vec<ModuleRow> {
     }
 }
 
+/// Reads the answer of `GET /events/recent`.
+pub fn parse_events(value: &Value) -> Vec<BusEvent> {
+    match value.as_array() {
+        Some(items) => items.iter().filter_map(events::bus_event).collect(),
+        None => Vec::new(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     #[test]
     fn modules_are_parsed() {
@@ -120,5 +197,34 @@ mod tests {
     #[test]
     fn an_answer_that_is_not_a_list_gives_no_modules() {
         assert!(parse_modules(&json!({})).is_empty());
+        assert!(parse_events(&json!({})).is_empty());
+    }
+
+    #[test]
+    fn events_are_parsed_and_broken_ones_skipped() {
+        let value = json!([
+            { "topic": "a.b", "source": "a", "data": { "severity": "low" } },
+            { "source": "no topic" }
+        ]);
+        let list = parse_events(&value);
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].topic, "a.b");
+        assert_eq!(list[0].data["severity"], "low");
+    }
+
+    #[test]
+    fn a_command_answer_is_a_success_or_the_error_text() {
+        assert_eq!(parse_outcome(&json!({ "ok": true })), Ok(()));
+        let failed = parse_outcome(&json!({ "ok": false, "error": "too many scans" }));
+        assert_eq!(failed, Err("too many scans".to_string()));
+        assert!(parse_outcome(&json!({})).is_err());
+    }
+
+    #[test]
+    fn known_status_codes_have_texts() {
+        assert!(status_text(429).contains("429"));
+        assert!(status_text(504).contains("504"));
+        assert!(status_text(500).contains("500"));
+        assert_ne!(status_text(401), status_text(403));
     }
 }

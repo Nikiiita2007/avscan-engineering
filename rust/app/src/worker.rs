@@ -1,19 +1,25 @@
 //! The background thread of the window: starts the orchestrator, polls the API, stops everything.
 
 use crate::api::{Api, ModuleRow};
+use crate::events::{self, BusEvent};
+use crate::text;
 
 use avscan_launcher as launcher;
 use eframe::egui;
+use serde_json::Value;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_secs(1);
 const STOP_WAIT: Duration = Duration::from_secs(8);
 const TAIL_BYTES: u64 = 32 * 1024;
+const HISTORY: u32 = 500;
 
 /// What the window shows about the orchestrator it works with.
 #[derive(Debug, Clone)]
@@ -24,6 +30,20 @@ pub struct Summary {
     pub modules: Vec<&'static str>,
 }
 
+/// A command for a module, sent from the form.
+pub struct Request {
+    pub module_id: String,
+    pub command: String,
+    pub args: Value,
+}
+
+/// The answer to a [`Request`].
+pub struct Done {
+    pub module_id: String,
+    pub command: String,
+    pub result: Result<(), String>,
+}
+
 pub enum Event {
     Starting,
     Started(Summary),
@@ -32,10 +52,18 @@ pub enum Event {
     Log(String),
     Failed(String),
     Stopped,
+    /// One live event of the bus.
+    Bus(BusEvent),
+    /// The events the orchestrator remembers, oldest first.
+    History(Vec<BusEvent>),
+    Lagged(u64),
+    Stream(String),
+    CommandDone(Done),
 }
 
 pub enum Command {
     Module { id: String, action: &'static str },
+    Run(Request),
     Stop,
 }
 
@@ -100,7 +128,7 @@ fn connect(options: &launcher::Options) -> Result<Link, String> {
     }
 }
 
-fn emit(tx: &Sender<Event>, ctx: &egui::Context, event: Event) {
+pub fn emit(tx: &Sender<Event>, ctx: &egui::Context, event: Event) {
     let _ = tx.send(event);
     ctx.request_repaint();
 }
@@ -147,6 +175,17 @@ fn stop_modules(api: &Api, rows: &[ModuleRow], session: Option<&mut launcher::Se
     session.stop();
 }
 
+/// Runs in its own thread: a command can take up to 30 s and must not stop the polling.
+fn run_command(api: &Api, tx: &Sender<Event>, ctx: &egui::Context, request: Request) {
+    let result = api.command(&request.module_id, &request.command, &request.args);
+    let done = Done {
+        module_id: request.module_id,
+        command: request.command,
+        result,
+    };
+    emit(tx, ctx, Event::CommandDone(done));
+}
+
 fn run(
     options: launcher::Options,
     tx: &Sender<Event>,
@@ -163,6 +202,11 @@ fn run(
     };
     let api = Api::new(link.port, &link.token);
     emit(tx, ctx, Event::Started(link.summary.clone()));
+    let stop = Arc::new(AtomicBool::new(false));
+    events::spawn(&api, tx.clone(), ctx.clone(), stop.clone());
+    if let Ok(list) = api.recent(HISTORY) {
+        emit(tx, ctx, Event::History(list));
+    }
     let mut rows: Vec<ModuleRow> = Vec::new();
     let mut last_log = String::new();
     loop {
@@ -173,11 +217,18 @@ fn run(
                     emit(tx, ctx, Event::ApiError(text));
                 }
             }
+            Ok(Command::Run(request)) => {
+                let api = api.clone();
+                let tx = tx.clone();
+                let ctx = ctx.clone();
+                thread::spawn(move || run_command(&api, &tx, &ctx, request));
+            }
             Err(RecvTimeoutError::Timeout) => {}
         }
         if let Some(session) = link.session.as_mut() {
             if !session.is_running() {
-                let text = "Оркестратор остановился.".to_string();
+                stop.store(true, Ordering::Relaxed);
+                let text = text::ORCH_STOPPED.to_string();
                 emit(tx, ctx, Event::Failed(text));
                 return;
             }
@@ -195,6 +246,7 @@ fn run(
             emit(tx, ctx, Event::Log(log));
         }
     }
+    stop.store(true, Ordering::Relaxed);
     stop_modules(&api, &rows, link.session.as_mut());
     emit(tx, ctx, Event::Stopped);
 }
