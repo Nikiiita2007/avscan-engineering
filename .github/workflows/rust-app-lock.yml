@@ -1,0 +1,41 @@
+name: rust-app-lock
+
+# Manual run (Actions > rust-app-lock > Run workflow). Creates rust/app/Cargo.lock with
+# `cargo generate-lockfile` and opens a draft pull request with it. The lock file does not
+# depend on the platform, so Linux is enough.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  lock:
+    name: create rust/app/Cargo.lock
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Generate the lock file
+        working-directory: rust/app
+        run: |
+          if [ -f Cargo.lock ]; then
+            echo 'rust/app/Cargo.lock already exists'
+            exit 1
+          fi
+          cargo generate-lockfile
+          head -n 5 Cargo.lock
+      - name: Commit it and open a pull request
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git checkout -b chore/app-lockfile-data
+          git add rust/app/Cargo.lock
+          git commit -m 'chore(app): add Cargo.lock'
+          git push origin chore/app-lockfile-data
+          gh pr create --draft --base master --head chore/app-lockfile-data \
+            --title 'Cargo.lock для rust/app' \
+            --body 'Lock file окна создан workflow rust-app-lock (cargo generate-lockfile). Дальше в rust-app.yml можно добавить --locked.'
