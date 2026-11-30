@@ -6,6 +6,7 @@ use crate::events::BusEvent;
 use crate::findings::{self, Filter, Finding, Progress, Severity};
 use crate::form::{default_arg, Form};
 use crate::text;
+use crate::tray::{Tray, TrayAction};
 use crate::worker::{Command, Done, Event, Request, Worker};
 
 use avscan_launcher as launcher;
@@ -46,6 +47,16 @@ fn severity_color(severity: Severity) -> egui::Color32 {
         Severity::Medium => YELLOW,
         Severity::Low => BLUE,
     }
+}
+
+fn running_count(modules: &[ModuleRow]) -> usize {
+    let mut count = 0;
+    for row in modules {
+        if row.state == "running" {
+            count += 1;
+        }
+    }
+    count
 }
 
 enum Phase {
@@ -92,6 +103,8 @@ pub struct App {
     progress: Option<Progress>,
     scan_end: Option<String>,
     stream: String,
+    tray: Option<Tray>,
+    tooltip: String,
 }
 
 impl App {
@@ -117,6 +130,8 @@ impl App {
             progress: None,
             scan_end: None,
             stream: String::new(),
+            tray: Tray::new(),
+            tooltip: String::new(),
         };
         app.start();
         app
@@ -251,6 +266,44 @@ impl App {
         }
         if self.closing && !busy {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
+    fn tray_text(&self) -> String {
+        let state = match &self.phase {
+            Phase::Starting => text::PH_STARTING,
+            Phase::Running => text::PH_RUNNING,
+            Phase::Stopping => text::PH_STOPPING,
+            Phase::Stopped => text::PH_STOPPED,
+            Phase::Failed(_) => text::PH_FAILED,
+        };
+        let total = self.modules.len();
+        let up = running_count(&self.modules);
+        format!("{}: {state} ({up}/{total})", text::TRAY_TITLE)
+    }
+
+    /// Reacts to the tray menu and keeps the tooltip of the icon up to date. Quit goes through
+    /// the usual close request, so the modules are stopped first.
+    fn handle_tray(&mut self, ctx: &egui::Context) {
+        let actions = match &self.tray {
+            Some(tray) => tray.poll(),
+            None => return,
+        };
+        for action in actions {
+            match action {
+                TrayAction::Show => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                TrayAction::Quit => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+            }
+        }
+        let line = self.tray_text();
+        if line != self.tooltip {
+            if let Some(tray) = &self.tray {
+                tray.set_tooltip(&line);
+            }
+            self.tooltip = line;
         }
     }
 
@@ -588,6 +641,7 @@ impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
         self.pump();
+        self.handle_tray(&ctx);
         self.handle_close(&ctx);
         let mut action = None;
         egui::CentralPanel::default().show(ui, |ui| {
@@ -638,5 +692,17 @@ mod tests {
         }
         colors.dedup();
         assert_eq!(colors.len(), 4);
+    }
+
+    #[test]
+    fn only_running_modules_are_counted() {
+        let row = |state: &str| ModuleRow {
+            id: "m".to_string(),
+            state: state.to_string(),
+            error: None,
+            commands: Vec::new(),
+        };
+        let list = [row("running"), row("failed"), row("running")];
+        assert_eq!(running_count(&list), 2);
     }
 }
