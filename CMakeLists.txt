@@ -191,6 +191,19 @@ if(AV_HOST)
   set_target_properties(avscan_module PROPERTIES OUTPUT_NAME avscan-module)
  endif()
 
+ # TCP connect port scanner: CLI and orchestrator module (see libs/netscan/netscan.hpp).
+ add_library(netscan INTERFACE)
+ target_include_directories(netscan INTERFACE libs/netscan)
+ target_link_libraries(netscan INTERFACE Threads::Threads)
+ if(WIN32)
+  target_link_libraries(netscan INTERFACE ws2_32)
+ endif()
+ add_executable(netscan_tests tests/netscan_test.cpp)
+ target_link_libraries(netscan_tests PRIVATE netscan)
+ add_test(NAME netscan COMMAND netscan_tests)
+ add_executable(avnetscan apps/netscan_main.cpp)
+ target_link_libraries(avnetscan PRIVATE modkit netscan)
+
  # Rules of the process and autorun scanner (pure, tested everywhere) and the Windows module (see docs/PROC_SCANNER.md).
  add_library(procscan INTERFACE)
  target_include_directories(procscan INTERFACE libs/procscan)
