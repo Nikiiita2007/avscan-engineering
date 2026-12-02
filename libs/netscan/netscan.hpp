@@ -1,6 +1,14 @@
 #pragma once
 // TCP connect scanner: target and port parsing, scope check, non-blocking connect with poll, banner grab.
 // IPv4 only. Header-only; builds on Windows (Winsock) and POSIX.
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#endif
 #include <algorithm>
 #include <atomic>
 #include <cstdint>
@@ -306,7 +314,7 @@ inline PortResult probe(std::uint32_t ip, std::uint16_t port, const Options& opt
 #else
             const short rd = POLLIN;
 #endif
-            if (detail::pollOne(s, rd, std::min(opt.timeoutMs, 500)) != 0) {
+            if (detail::pollOne(s, rd, (std::min)(opt.timeoutMs, 500)) != 0) {
                 char buf[256];
                 const int n = ::recv(s, buf, sizeof(buf), 0);
                 if (n > 0) r.banner = detail::printable(buf, n);
@@ -331,7 +339,7 @@ inline std::size_t scan(const std::vector<std::uint32_t>& hosts, const std::vect
     if (total == 0 || total > kMaxJobs) return 0;
     std::atomic<std::size_t> next{0}, done{0};
     std::mutex cbMutex;
-    const int workers = std::max(1, std::min(opt.concurrency, 512));
+    const int workers = (std::max)(1, (std::min)(opt.concurrency, 512));
     auto work = [&]() {
         for (;;) {
             if (cancel) return;

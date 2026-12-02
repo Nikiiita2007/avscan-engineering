@@ -6,7 +6,7 @@
   "description": "TCP connect port scanner with banner grab. Scans only loopback and private ranges unless allow_public is 1. Use only on networks you own or may test.",
   "entry": { "exe": "avnetscan.exe", "args": ["--module"] },
   "capabilities": ["scan.start", "scan.stop"],
-  "permissions": ["net.connect"],
+  "permissions": ["net.outbound"],
   "events": {
     "publishes": ["netscan.port", "netscan.progress", "netscan.done"],
     "subscribes": ["host.shutdown"]
