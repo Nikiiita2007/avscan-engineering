@@ -136,6 +136,7 @@ impl ScanSnapshot {
                 .get("partial")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
+                || state == ScanState::Stopped
                 || skipped > 0
                 || errors > 0
                 || truncated,

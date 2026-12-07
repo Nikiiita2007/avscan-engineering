@@ -228,13 +228,10 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
         }
 
         if ($NativeWindow) {
-            $provider = 'AVScanCiSmoke'
-            if (-not [System.Diagnostics.EventLog]::SourceExists($provider)) {
-                [System.Diagnostics.EventLog]::CreateEventSource($provider, 'Application')
-            }
+            $provider = "AVScanCi-$([guid]::NewGuid().ToString('N'))"
             foreach ($eventId in 201..344) {
-                [System.Diagnostics.EventLog]::WriteEntry(
-                    $provider, 'AVScan portable smoke event', [System.Diagnostics.EventLogEntryType]::Information, $eventId)
+                $message = & eventcreate.exe /L APPLICATION /SO $provider /T INFORMATION /ID $eventId /D 'AVScan portable smoke event'
+                if ($LASTEXITCODE -ne 0) { throw "Could not write Windows test event ${eventId}: $message" }
             }
             Wait-ForCheck 'Windows adapter to deliver 144 log records in multiple batches' {
                 try {

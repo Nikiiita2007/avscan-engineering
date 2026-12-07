@@ -61,6 +61,10 @@ struct Report {
 }
 
 impl Report {
+    fn normalize_coverage(&mut self) {
+        self.partial |= matches!(self.state, TerminalState::Stopped);
+    }
+
     fn valid(&self) -> bool {
         let timestamp = self.started_at.as_bytes();
         valid_id(&self.id)
@@ -138,7 +142,8 @@ impl ScanHistory {
     }
 
     fn write_report(&self, value: Value) -> io::Result<()> {
-        let report: Report = serde_json::from_value(value)?;
+        let mut report: Report = serde_json::from_value(value)?;
+        report.normalize_coverage();
         if !report.valid() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -232,7 +237,8 @@ impl ScanHistory {
                         "scan report is too large",
                     ));
                 }
-                let report: Report = serde_json::from_slice(&bytes)?;
+                let mut report: Report = serde_json::from_slice(&bytes)?;
+                report.normalize_coverage();
                 if !report.valid() || id_from_path(&path) != Some(report.id.as_str()) {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -273,6 +279,18 @@ mod tests {
             "scanned": 1, "flagged": 0, "skipped": 0, "errors": 0, "seconds": 0,
             "partial": false, "truncated": false,
         })
+    }
+
+    #[test]
+    fn stopped_reports_from_older_versions_are_returned_as_partial() {
+        let profile = profile();
+        let store = ScanHistory::beside_config(&profile.join("orchestrator.json"));
+        fs::create_dir_all(&store.directory).unwrap();
+        let mut old = terminal_report(1);
+        old["state"] = json!("stopped");
+        fs::write(store.directory.join("1-1-1.json"), old.to_string()).unwrap();
+        assert!(store.read().unwrap().scans[0].partial);
+        fs::remove_dir_all(profile).unwrap();
     }
 
     #[test]
