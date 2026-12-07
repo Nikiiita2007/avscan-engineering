@@ -8,7 +8,7 @@
   "capabilities": ["scan.file", "scan.buffer", "monitor.directory"],
   "permissions": ["fs.read", "fs.write", "etw"],
   "events": {
-    "publishes": ["antivirus.scan", "antivirus.threat", "antivirus.log"],
+    "publishes": ["antivirus.scan", "antivirus.scan_report", "antivirus.threat", "antivirus.log"],
     "subscribes": ["host.shutdown"]
   },
   "restart": { "policy": "on_failure", "max_restarts": 3 },

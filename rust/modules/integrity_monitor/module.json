@@ -1,0 +1,36 @@
+{
+  "id": "integrity_monitor",
+  "name": "Integrity Monitor",
+  "version": "0.1.0",
+  "api_version": 1,
+  "entry": {
+    "exe": "integrity-monitor.exe"
+  },
+  "capabilities": [
+    "integrity.baseline",
+    "integrity.check",
+    "integrity.watch",
+    "integrity.unwatch",
+    "integrity.cancel"
+  ],
+  "permissions": [
+    "fs.read",
+    "fs.write"
+  ],
+  "events": {
+    "publishes": [
+      "integrity_monitor.report",
+      "integrity_monitor.finding"
+    ],
+    "subscribes": [
+      "host.integrity.reconcile"
+    ]
+  },
+  "restart": {
+    "policy": "on_failure",
+    "max_restarts": 2
+  },
+  "config": {
+    "command_roots": []
+  }
+}

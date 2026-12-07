@@ -25,7 +25,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use axum::extract::{Path, Query, Request, State};
-use axum::http::header::{AUTHORIZATION, HOST, ORIGIN, WWW_AUTHENTICATE};
+use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, HOST, ORIGIN, WWW_AUTHENTICATE};
 use axum::http::StatusCode;
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
@@ -58,6 +58,8 @@ struct Status {
     restart_attempt: Option<u32>,
     error: Option<String>,
     capabilities: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan_roots: Option<Vec<String>>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +95,7 @@ fn status(info: ModuleInfo) -> Status {
         restart_attempt,
         error,
         capabilities: info.capabilities,
+        scan_roots: info.scan_roots,
     }
 }
 
@@ -235,7 +238,13 @@ async fn command(
     let queued = shared.lock().await.command(&id, request.name, request.args);
     let outcome = queued.map_err(fail)?;
     match tokio::time::timeout(COMMAND_TIMEOUT, outcome).await {
-        Ok(Ok(result)) => Ok(Json(json!({"ok": result.ok, "error": result.error}))),
+        Ok(Ok(result)) => {
+            let mut answer = json!({"ok": result.ok, "error": result.error});
+            if let Some(data) = result.data {
+                answer["data"] = data;
+            }
+            Ok(Json(answer))
+        }
         Ok(Err(_)) => Err((
             StatusCode::BAD_GATEWAY,
             Json(json!({"error": "module ended before it answered"})),
@@ -277,6 +286,25 @@ async fn recent(
     let events = shared.lock().await.recent(limit);
     let shown = |event: crate::bus::BusEvent| json!({"topic": event.topic, "source": event.source, "data": event.data});
     Json(events.into_iter().map(shown).collect())
+}
+
+async fn scan_history(State(shared): State<Shared>) -> Result<impl IntoResponse, ApiError> {
+    let history = shared.lock().await.scan_history().ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"error": "scan history is disabled"})),
+        )
+    })?;
+    let page = match tokio::task::spawn_blocking(move || history.read()).await {
+        Ok(Ok(page)) => page,
+        _ => {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": "could not read scan history"})),
+            ))
+        }
+    };
+    Ok(([(CACHE_CONTROL, "no-store")], Json(page)))
 }
 
 async fn events(
@@ -323,6 +351,7 @@ pub fn router_with_token(shared: Shared, token: Option<String>) -> Router {
         .route("/modules/{id}/command", post(command))
         .route("/events", get(events).post(publish))
         .route("/events/recent", get(recent))
+        .route("/scans/history", get(scan_history))
         .with_state(shared);
     let app = match token {
         Some(token) => {
@@ -687,6 +716,7 @@ mod tests {
             id: "x".to_string(),
             status: value,
             capabilities: vec!["scan.run".to_string()],
+            scan_roots: None,
         };
         let failed = status(info(ModuleStatus::Failed("reason".into())));
         assert_eq!(failed.state, "failed");

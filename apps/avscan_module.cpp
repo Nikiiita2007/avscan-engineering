@@ -5,9 +5,12 @@
 #include "avscan.h"
 #include "modkit.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <string>
 #include <thread>
@@ -15,6 +18,9 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
+#include <process.h>
+#else
+#include <unistd.h>
 #endif
 
 namespace {
@@ -26,6 +32,78 @@ using av::modkit::Outcome;
 constexpr const char* kVersion = "0.4.0";
 constexpr std::size_t kMaxPaths = 256;
 constexpr std::size_t kMaxFiles = 20000;
+using ScanClock = std::chrono::steady_clock;
+
+struct ScanTotals {
+    std::size_t scanned = 0;
+    std::size_t flagged = 0;
+    std::size_t skipped = 0;
+    std::size_t errors = 0;
+    bool truncated = false;
+    bool interrupted = false;
+
+    bool partial() const { return skipped != 0 || errors != 0 || truncated || interrupted; }
+
+    json::Value snapshot(const char* state, ScanClock::time_point began) const {
+        const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(ScanClock::now() - began).count();
+        auto data = json::Value::object();
+        data.set("state", json::Value::string(state));
+        data.set("scanned", json::Value::integer(static_cast<long long>(scanned)));
+        data.set("flagged", json::Value::integer(static_cast<long long>(flagged)));
+        data.set("skipped", json::Value::integer(static_cast<long long>(skipped)));
+        data.set("errors", json::Value::integer(static_cast<long long>(errors)));
+        data.set("seconds", json::Value::integer(static_cast<long long>(seconds)));
+        data.set("partial", json::Value::boolean(partial()));
+        data.set("truncated", json::Value::boolean(truncated));
+        return data;
+    }
+};
+
+struct ScanRun {
+    const char* command;
+    const char* scope;
+    std::chrono::system_clock::time_point started = std::chrono::system_clock::now();
+    ScanClock::time_point began = ScanClock::now();
+
+    std::string id = makeId(started);
+
+    static std::string makeId(std::chrono::system_clock::time_point time) {
+        static std::atomic<unsigned long long> sequence{0};
+#ifdef _WIN32
+        const auto pid = _getpid();
+#else
+        const auto pid = getpid();
+#endif
+        const auto nanos = std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
+        return std::to_string(nanos) + "-" + std::to_string(pid) + "-" + std::to_string(++sequence);
+    }
+
+    json::Value report(const std::vector<fs::path>& targets, const ScanTotals& totals, const char* state) const {
+        const auto timestamp = std::chrono::system_clock::to_time_t(started);
+        std::tm utc{};
+#ifdef _WIN32
+        gmtime_s(&utc, &timestamp);
+#else
+        gmtime_r(&timestamp, &utc);
+#endif
+        char date[32]{};
+        std::strftime(date, sizeof date, "%Y-%m-%dT%H:%M:%SZ", &utc);
+        auto data = totals.snapshot(state, began);
+        data.set("id", json::Value::string(id));
+        data.set("started_at", json::Value::string(date));
+        data.set("command", json::Value::string(command));
+        data.set("scope", json::Value::string(scope));
+        data.set("path_count", json::Value::integer(static_cast<long long>(targets.size())));
+        auto preview = json::Value::array();
+        for (const auto& target : targets) {
+            if (preview.items.size() == 12) break;
+            auto path = av::modkit::toUtf8(target);
+            if (path.size() <= 384) preview.push(json::Value::string(std::move(path)));
+        }
+        data.set("paths", std::move(preview));
+        return data;
+    }
+};
 
 struct EngineDeleter {
     void operator()(avscan_engine* e) const { avscan_close(e); }
@@ -75,94 +153,91 @@ public:
 
     Outcome scanFiles(const json::Value& args) {
         if (!engine_) return Outcome{false, "the module is not started"};
-        const json::Value* list = args.find("paths");
-        if (!list || !list->isArray() || list->items.empty() || list->items.size() > kMaxPaths)
-            return Outcome{false, "paths must be a non-empty array of strings (at most 256)"};
         std::vector<fs::path> targets;
-        for (const auto& item : list->items) {
-            if (!item.isString()) return Outcome{false, "paths must be an array of strings"};
-            const auto resolved = av::modkit::resolvePath(item.s);
-            if (!resolved) return Outcome{false, item.s + " is not a valid absolute path"};
-            if (!av::modkit::insideRoots(*resolved, roots_)) return Outcome{false, item.s + " is outside command_roots"};
-            targets.push_back(*resolved);
-        }
+        const auto error = resolveSelected(args.find("paths"), targets);
+        if (!error.empty()) return Outcome{false, error};
 
-        std::vector<fs::path> files;
-        bool truncated = false;
-        for (const auto& target : targets) {
-            std::error_code ec;
-            if (!fs::is_directory(target, ec)) {
-                files.push_back(target);
-                continue;
-            }
-            fs::recursive_directory_iterator it(target, fs::directory_options::skip_permission_denied, ec);
-            const fs::recursive_directory_iterator end;
-            for (; !ec && it != end; it.increment(ec)) {
-                std::error_code entryEc;
-                if (it->is_symlink(entryEc) || !it->is_regular_file(entryEc)) continue;
-                if (files.size() >= kMaxFiles) {
-                    truncated = true;
-                    break;
-                }
-                files.push_back(it->path());
-            }
+        const ScanRun run{"scan.file", "selected"};
+        ScanTotals totals;
+        const char* state = "finished";
+        try {
+            scanTargets(targets, totals, kMaxFiles, nullptr, [&](const fs::path& file) {
+                scanOne(file, totals, true);
+            });
+        } catch (const std::exception& e) {
+            ++totals.errors;
+            state = "failed";
+            rt_.log(std::string("file scan failed: ") + e.what());
+        } catch (...) {
+            ++totals.errors;
+            state = "failed";
+            rt_.log("file scan failed");
         }
-
-        std::size_t flagged = 0, errors = 0;
-        for (const auto& file : files) {
-            const std::string path = av::modkit::toUtf8(file);
-            avscan_result* raw = nullptr;
-            const int rc = avscan_scan_path(engine_.get(), path.c_str(), &raw);
-            ResultPtr result(raw);
-            if (rc != AVSCAN_OK || !result) {
-                ++errors;
-                rt_.log("scan failed for " + path + ": " + text(avscan_last_error()));
-                continue;
-            }
-            const avscan_status status = avscan_result_status(result.get());
-            json::Value data = describe(path, result.get());
-            rt_.event("antivirus.scan", data);
-            if (status == AVSCAN_STATUS_ERROR) ++errors;
-            if (status == AVSCAN_STATUS_INFECTED || status == AVSCAN_STATUS_SUSPICIOUS) {
-                ++flagged;
-                publishThreat(std::move(data), result.get(), status);
-            }
-        }
-        std::string summary = "scanned " + std::to_string(files.size()) + " files, flagged " + std::to_string(flagged) +
-                              ", errors " + std::to_string(errors);
-        if (truncated) summary += " (stopped at the limit of " + std::to_string(kMaxFiles) + " files; use scan.full for more)";
-        rt_.log(summary);
-        return Outcome{};
+        auto report = run.report(targets, totals, state);
+        rt_.event("antivirus.scan_report", report);
+        logSummary("file scan", totals);
+        return Outcome{true, {}, std::move(report)};
     }
 
-    // Starts a scan of the given folders (default: all command_roots) in the background and returns at once.
+    // An empty or invalid selection must never start a broader scan.
     Outcome startFull(const json::Value& args) {
         if (!engine_) return Outcome{false, "the module is not started"};
-        std::vector<fs::path> targets;
-        if (const json::Value* list = args.find("paths"); list && list->isArray()) {
-            for (const auto& item : list->items) {
-                if (!item.isString() || item.s.empty()) continue;
-                const auto resolved = av::modkit::resolvePath(item.s);
-                if (!resolved) return Outcome{false, item.s + " is not a valid absolute path"};
-                if (!av::modkit::insideRoots(*resolved, roots_)) return Outcome{false, item.s + " is outside command_roots"};
-                targets.push_back(*resolved);
-            }
+        for (const auto& key : args.keys) {
+            if (key != "scope" && key != "paths") return Outcome{false, "unknown scan.full argument: " + key};
         }
-        if (targets.empty()) targets = roots_;
+        const auto* scope = args.find("scope");
+        const auto* paths = args.find("paths");
+        const bool all = scope && scope->isString() && scope->s == "all";
+        if (scope && !all && !(scope->isString() && scope->s == "selected")) {
+            return Outcome{false, "scope must be 'all' or 'selected'"};
+        }
+        std::vector<fs::path> targets;
+        if (all) {
+            if (paths) return Outcome{false, "scope 'all' cannot be combined with paths"};
+            targets = roots_;
+            removeOverlaps(targets);
+        } else {
+            if (!paths) return Outcome{false, "provide selected paths or explicitly set scope to 'all'"};
+            const auto error = resolveSelected(paths, targets);
+            if (!error.empty()) return Outcome{false, error};
+        }
         if (targets.empty()) return Outcome{false, "command_roots is empty: nothing to scan"};
+        const ScanRun run{"scan.full", all ? "all" : "selected"};
         std::lock_guard<std::mutex> lock(fullMutex_);
         if (fullRunning_) return Outcome{false, "a full scan is already running"};
         joinFull();
         cancel_ = false;
+        const auto accepted = run.report(targets, ScanTotals{}, "running");
+        saveReport(accepted);
         fullRunning_ = true;
-        fullThread_ = std::thread([this, targets]() { runFull(targets); });
-        return Outcome{};
+        try {
+            fullThread_ = std::thread([this, targets = std::move(targets), run]() { runFull(targets, run); });
+        } catch (...) {
+            fullRunning_ = false;
+            saveReport(run.report({}, ScanTotals{}, "failed"));
+            throw;
+        }
+        return Outcome{true, {}, accepted};
     }
 
-    Outcome stopFull(const json::Value&) {
-        if (!fullRunning_) return Outcome{false, "no full scan is running"};
+    Outcome scanStatus(const json::Value& args) {
+        std::lock_guard<std::mutex> lock(reportMutex_);
+        if (!report_.isObject()) return Outcome{false, "no background scan is available"};
+        if (const auto* id = args.find("id"); id && (!id->isString() || id->s != report_.getString("id"))) {
+            return Outcome{false, "the requested scan is no longer active or latest"};
+        }
+        return Outcome{true, {}, report_};
+    }
+
+    Outcome stopFull(const json::Value& args) {
+        std::lock_guard<std::mutex> lock(reportMutex_);
+        if (!fullRunning_ || report_.getString("state") != "running")
+            return Outcome{false, "no full scan is running"};
+        if (const auto* id = args.find("id"); id && (!id->isString() || id->s != report_.getString("id"))) {
+            return Outcome{false, "the requested scan is no longer active"};
+        }
         cancel_ = true;
-        return Outcome{};
+        return Outcome{true, {}, report_};
     }
 
     // Ends a running full scan and waits for its thread.
@@ -173,83 +248,183 @@ public:
     }
 
 private:
+    std::string resolveSelected(const json::Value* list, std::vector<fs::path>& targets) const {
+        if (!list || !list->isArray() || list->items.empty() || list->items.size() > kMaxPaths)
+            return "paths must be a non-empty array of strings (at most 256)";
+        for (const auto& item : list->items) {
+            if (!item.isString()) return "paths must be an array of strings";
+            const auto resolved = av::modkit::resolvePath(item.s);
+            if (!resolved) return item.s + " is not a valid absolute path";
+            if (!av::modkit::insideRoots(*resolved, roots_)) return item.s + " is outside command_roots";
+            targets.push_back(*resolved);
+        }
+        removeOverlaps(targets);
+        return {};
+    }
+
+    static void removeOverlaps(std::vector<fs::path>& targets) {
+        std::vector<fs::path> directories;
+        for (const auto& target : targets) {
+            std::error_code ec;
+            if (fs::is_directory(fs::symlink_status(target, ec))) directories.push_back(target);
+        }
+        std::vector<fs::path> unique;
+        for (const auto& target : targets) {
+            const auto key = av::modkit::foldPath(target);
+            const bool duplicate = std::any_of(unique.begin(), unique.end(), [&](const auto& existing) {
+                return av::modkit::foldPath(existing) == key;
+            });
+            const bool nested = std::any_of(directories.begin(), directories.end(), [&](const auto& directory) {
+                const auto base = av::modkit::foldPath(directory);
+                return base != key && key.starts_with(base.ends_with("/") ? base : base + "/");
+            });
+            if (!duplicate && !nested) unique.push_back(target);
+        }
+        targets = std::move(unique);
+    }
+
+    void saveReport(const json::Value& report) {
+        std::lock_guard<std::mutex> lock(reportMutex_);
+        report_ = report;
+    }
+
     void joinFull() {
         if (fullThread_.joinable()) fullThread_.join();
     }
 
-    void runFull(const std::vector<fs::path>& targets) {
-        try {
-            runFullImpl(targets);
-        } catch (const std::exception& e) {
-            rt_.log(std::string("full scan failed: ") + e.what());
-        } catch (...) {
-            rt_.log("full scan failed");
+    template <class VisitFile>
+    void scanTargets(const std::vector<fs::path>& targets, ScanTotals& totals, std::size_t limit,
+                     const std::atomic<bool>* canceled, VisitFile visit) {
+        std::size_t attempted = 0;
+        auto active = [&] { return !totals.truncated && !(canceled && *canceled); };
+        const fs::directory_iterator end;
+        std::vector<std::pair<fs::path, fs::directory_iterator>> directories;
+        auto visitEntry = [&](const fs::path& path) {
+            std::error_code ec;
+            const auto status = fs::symlink_status(path, ec);
+            if (ec || !fs::exists(status)) {
+                ++totals.errors;
+                rt_.log("cannot inspect " + av::modkit::toUtf8(path) + ": " +
+                        (ec ? ec.message() : "path does not exist"));
+            } else if (fs::is_directory(status)) {
+                const auto resolved = fs::canonical(path, ec);
+                if (ec) {
+                    ++totals.errors;
+                    rt_.log("cannot resolve directory " + av::modkit::toUtf8(path) + ": " + ec.message());
+                } else if (av::modkit::foldPath(resolved) != av::modkit::foldPath(path) ||
+                           !av::modkit::insideRoots(resolved, roots_)) {
+                    ++totals.skipped;
+                } else {
+                    fs::directory_iterator entries(resolved, ec);
+                    if (ec) {
+                        ++totals.errors;
+                        rt_.log("cannot read " + av::modkit::toUtf8(resolved) + ": " + ec.message());
+                    } else if (entries != end) {
+                        directories.emplace_back(resolved, std::move(entries));
+                    }
+                }
+            } else if (!fs::is_regular_file(status)) {
+                ++totals.skipped;
+            } else if (attempted == limit) {
+                totals.truncated = true;
+            } else {
+                ++attempted;
+                visit(path);
+            }
+        };
+        for (const auto& target : targets) {
+            if (!active()) {
+                totals.interrupted = canceled && *canceled;
+                break;
+            }
+            visitEntry(target);
+            while (!directories.empty() && active()) {
+                auto& [directory, entries] = directories.back();
+                const auto child = entries->path();
+                std::error_code ec;
+                entries.increment(ec);
+                if (ec) {
+                    ++totals.errors;
+                    rt_.log("cannot finish reading " + av::modkit::toUtf8(directory) + ": " + ec.message());
+                }
+                if (ec || entries == end) directories.pop_back();
+                visitEntry(child);
+            }
+            if (!directories.empty() && canceled && *canceled) {
+                totals.interrupted = true;
+                break;
+            }
         }
-        fullRunning_ = false;
     }
 
-    void runFullImpl(const std::vector<fs::path>& targets) {
-        using clock = std::chrono::steady_clock;
-        const auto began = clock::now();
-        auto lastReport = began;
-        std::size_t scanned = 0, flagged = 0, errors = 0;
-
-        auto report = [&](const char* topic, const char* state) {
-            const auto seconds = std::chrono::duration_cast<std::chrono::seconds>(clock::now() - began).count();
-            json::Value d = json::Value::object();
-            d.set("state", json::Value::string(state));
-            d.set("scanned", json::Value::integer(static_cast<long long>(scanned)));
-            d.set("flagged", json::Value::integer(static_cast<long long>(flagged)));
-            d.set("errors", json::Value::integer(static_cast<long long>(errors)));
-            d.set("seconds", json::Value::integer(static_cast<long long>(seconds)));
-            rt_.event(topic, std::move(d));
-        };
-
-        auto scanOne = [&](const fs::path& file) {
-            const std::string path = av::modkit::toUtf8(file);
-            avscan_result* raw = nullptr;
-            const int rc = avscan_scan_path(engine_.get(), path.c_str(), &raw);
-            ResultPtr result(raw);
-            ++scanned;
-            if (rc != AVSCAN_OK || !result) {
-                ++errors;
-                return;
-            }
-            const avscan_status status = avscan_result_status(result.get());
-            if (status == AVSCAN_STATUS_ERROR) {
-                ++errors;
-            } else if (status == AVSCAN_STATUS_INFECTED || status == AVSCAN_STATUS_SUSPICIOUS) {
-                ++flagged;
-                publishThreat(describe(path, result.get()), result.get(), status);
-            }
-        };
-
-        rt_.log("full scan started");
-        report("antivirus.progress", "running");
-        for (const auto& target : targets) {
-            if (cancel_) break;
-            std::error_code ec;
-            if (!fs::is_directory(target, ec)) {
-                scanOne(target);
-                continue;
-            }
-            fs::recursive_directory_iterator it(target, fs::directory_options::skip_permission_denied, ec);
-            const fs::recursive_directory_iterator end;
-            for (; !ec && it != end && !cancel_; it.increment(ec)) {
-                std::error_code entryEc;
-                if (it->is_symlink(entryEc) || !it->is_regular_file(entryEc)) continue;
-                scanOne(it->path());
-                if (clock::now() - lastReport >= std::chrono::seconds(2)) {
-                    report("antivirus.progress", "running");
-                    lastReport = clock::now();
-                }
-            }
-            if (ec) rt_.log("full scan: cannot continue in " + av::modkit::toUtf8(target) + ": " + ec.message());
+    void scanOne(const fs::path& file, ScanTotals& totals, bool publishFile) {
+        const auto path = av::modkit::toUtf8(file);
+        avscan_result* raw = nullptr;
+        const int rc = avscan_scan_path(engine_.get(), path.c_str(), &raw);
+        ResultPtr result(raw);
+        if (rc != AVSCAN_OK || !result) {
+            ++totals.errors;
+            rt_.log("scan failed for " + path + ": " + text(avscan_last_error()));
+            return;
         }
-        const char* state = cancel_ ? "stopped" : "finished";
-        report("antivirus.scan_done", state);
-        rt_.log(std::string("full scan ") + state + ": " + std::to_string(scanned) + " files, flagged " + std::to_string(flagged) +
-                ", errors " + std::to_string(errors));
+        const auto status = avscan_result_status(result.get());
+        if (status == AVSCAN_STATUS_ERROR) {
+            ++totals.errors;
+        } else if (status == AVSCAN_STATUS_SKIPPED || avscan_result_partial(result.get())) {
+            ++totals.skipped;
+        } else {
+            ++totals.scanned;
+        }
+        const bool flagged = status == AVSCAN_STATUS_INFECTED || status == AVSCAN_STATUS_SUSPICIOUS;
+        if (!publishFile && !flagged) return;
+        auto data = describe(path, result.get());
+        if (publishFile) rt_.event("antivirus.scan", data);
+        if (flagged) {
+            ++totals.flagged;
+            publishThreat(std::move(data), result.get(), status);
+        }
+    }
+
+    void logSummary(const std::string& action, const ScanTotals& totals) {
+        auto summary = action + ": checked " + std::to_string(totals.scanned) +
+                       ", flagged " + std::to_string(totals.flagged) +
+                       ", skipped " + std::to_string(totals.skipped) +
+                       ", errors " + std::to_string(totals.errors);
+        if (totals.truncated) summary += " (file limit reached; use scan.full for more)";
+        rt_.log(summary);
+    }
+
+    void runFull(const std::vector<fs::path>& targets, const ScanRun& run) {
+        const auto began = run.began;
+        auto lastReport = began;
+        ScanTotals totals;
+        const char* state = "failed";
+        try {
+            rt_.event("antivirus.progress", run.report(targets, totals, "running"));
+            scanTargets(targets, totals, std::numeric_limits<std::size_t>::max(), &cancel_,
+                        [&](const fs::path& file) {
+                scanOne(file, totals, false);
+                const auto now = ScanClock::now();
+                if (now - lastReport >= std::chrono::seconds(2)) {
+                    const auto report = run.report(targets, totals, "running");
+                    saveReport(report);
+                    rt_.event("antivirus.progress", report);
+                    lastReport = now;
+                }
+            });
+            state = totals.interrupted ? "stopped" : "finished";
+        } catch (const std::exception& e) {
+            ++totals.errors;
+            rt_.log(std::string("full scan failed: ") + e.what());
+        } catch (...) {
+            ++totals.errors;
+            rt_.log("full scan failed");
+        }
+        const auto report = run.report(targets, totals, state);
+        saveReport(report);
+        rt_.event("antivirus.scan_done", report);
+        logSummary(std::string("full scan ") + state, totals);
+        fullRunning_ = false;
     }
 
     // Adds severity, rule and message, so that the panel shows the finding.
@@ -308,6 +483,8 @@ private:
     std::vector<fs::path> roots_;
     EnginePtr engine_;
     std::mutex fullMutex_;
+    std::mutex reportMutex_;
+    json::Value report_;
     std::thread fullThread_;
     std::atomic<bool> fullRunning_{false};
     std::atomic<bool> cancel_{false};
@@ -332,6 +509,7 @@ int main(int argc, char** argv) {
     rt.onStop([&module]() { module.shutdown(); });
     rt.command("scan.file", [&module](const json::Value& args) { return module.scanFiles(args); });
     rt.command("scan.full", [&module](const json::Value& args) { return module.startFull(args); });
+    rt.command("scan.status", [&module](const json::Value& args) { return module.scanStatus(args); });
     rt.command("scan.stop", [&module](const json::Value& args) { return module.stopFull(args); });
     return rt.run();
 }

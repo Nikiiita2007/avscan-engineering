@@ -10,6 +10,7 @@ Status: stage 6.2 (protocol, HTTP), 6.3 (CLI client), 6.4 (path restriction), 6.
 ## command_result (module to host)
 - `type`: `command_result`, `id`: the request id, `module`: module id.
 - `payload.ok`: boolean. `payload.error`: optional string.
+- `payload.data`: optional result object, returned as `data` in the Rust HTTP API. The antivirus `scan.file` command uses it for the [scan summary](../FULL_SCAN.md#как-читать-счётчики).
 - A `command_result` with an unknown id is a protocol violation and fails the session.
 - Progress and findings are published as normal `event` messages on topics the module declares, so they reach SSE.
 - A module may answer later than it receives the next message: all three modules answer a valid command from a worker thread when the analysis is done, and keep answering `ping` meanwhile. The answers of different commands can arrive in any order; the `id` pairs each one with its request.
@@ -44,6 +45,7 @@ SSE is live only, so a client that connects later would see nothing. The orchest
 - `GET /modules`: a list of `{id, state, restart_attempt, error, capabilities}`. `state` is `starting`, `running`, `restarting`, `stopped` or `failed`; `restart_attempt` is set while restarting; `error` is the reason of a failure; `capabilities` are the names from the manifest and are the valid command names.
 - `GET /events`: Server-Sent Events, live only. Event `module_event` carries `{topic, source, data}`; event `lagged` carries `{dropped}`; a keep-alive comment arrives every 15 s.
 - `GET /events/recent`: the event history described above.
+- `GET /scans/history` returns the authenticated, persisted antivirus scan history. The reply contains `version: 1`, the retention `limit`, newest-first `scans` and a `warning` flag if some reports could not be saved or read. The live findings feed is separate.
 - `POST /modules/{id}/start`: 202; 404 unknown module; 409 already running or still stopping.
 - `POST /modules/{id}/stop`: 202, does not wait for exit; 404; 409 not running.
 - `POST /modules/{id}/command` with `{"name":"...","args":{}}`: 200 with `{ok,error}` when the module answers; 404; 409; 429; 502 if the module ended; 504 after 30 s.

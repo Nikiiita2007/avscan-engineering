@@ -34,6 +34,7 @@ use tokio::time::Instant;
 use tracing::{info, warn};
 
 use crate::bus::{topic_allowed, BusEvent};
+use crate::scan_history::ScanHistory;
 
 /// Upper bound of commands waiting for a `command_result` per session.
 const MAX_PENDING_COMMANDS: usize = 16;
@@ -65,6 +66,7 @@ fn violation(msg: impl Into<String>) -> HostError {
 pub struct CommandOutcome {
     pub ok: bool,
     pub error: Option<String>,
+    pub data: Option<Value>,
 }
 
 impl CommandOutcome {
@@ -72,6 +74,7 @@ impl CommandOutcome {
         Self {
             ok: false,
             error: Some(reason.into()),
+            data: None,
         }
     }
 }
@@ -190,6 +193,7 @@ pub struct Session<R, W> {
     command_seq: u32,
     pending: HashMap<String, oneshot::Sender<CommandOutcome>>,
     dropped_events: u32,
+    scan_history: Option<ScanHistory>,
 }
 
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
@@ -211,7 +215,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             command_seq: 0,
             pending: HashMap::new(),
             dropped_events: 0,
+            scan_history: None,
         }
+    }
+
+    pub(crate) fn set_scan_history(&mut self, history: Option<ScanHistory>) {
+        self.scan_history = history;
     }
 
     /// Number of events dropped because their topic was not declared.
@@ -315,7 +324,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
                     return SessionEnd::Failed("event bus closed".to_string());
                 }
                 Wake::Received(Ok(msg)) => {
-                    if let Err(e) = self.dispatch(&msg) {
+                    if let Err(e) = self.dispatch(&msg).await {
                         return SessionEnd::Failed(e.to_string());
                     }
                 }
@@ -373,10 +382,10 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
         Ok(())
     }
 
-    fn dispatch(&mut self, msg: &Message) -> Result<(), HostError> {
+    async fn dispatch(&mut self, msg: &Message) -> Result<(), HostError> {
         self.check_envelope(msg)?;
         match msg.msg_type.as_str() {
-            "event" => self.handle_event(msg),
+            "event" => self.handle_event(msg).await,
             "log" => self.handle_log(msg),
             "command_result" => self.handle_command_result(msg)?,
             "pong" => {}
@@ -412,7 +421,7 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             }
             match msg.msg_type.as_str() {
                 "log" => self.handle_log(&msg),
-                "event" => self.handle_event(&msg),
+                "event" => self.handle_event(&msg).await,
                 "command_result" => self.handle_command_result(&msg)?,
                 other if strict => {
                     let text = format!("unexpected '{other}' while waiting for '{ty}'");
@@ -476,11 +485,16 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             .and_then(Value::as_str)
             .map(str::to_string);
         // The requester may have given up waiting; that is fine.
-        let _ = reply.send(CommandOutcome { ok, error });
+        let data = msg
+            .payload
+            .get("data")
+            .filter(|value| value.is_object())
+            .cloned();
+        let _ = reply.send(CommandOutcome { ok, error, data });
         Ok(())
     }
 
-    fn handle_event(&mut self, msg: &Message) {
+    async fn handle_event(&mut self, msg: &Message) {
         if !self.running {
             return;
         }
@@ -495,6 +509,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             .get("data")
             .cloned()
             .unwrap_or_else(|| json!({}));
+        if self.manifest.id == "antivirus"
+            && matches!(topic, "antivirus.scan_report" | "antivirus.scan_done")
+        {
+            if let Some(history) = &self.scan_history {
+                history.record(&data).await;
+            }
+        }
         let event = BusEvent {
             topic: topic.to_string(),
             data,
@@ -738,7 +759,11 @@ mod tests {
             assert_eq!(command.payload["name"], "log.hunt");
             assert_eq!(command.payload["args"]["path"], "/tmp/x");
             let id = command.id.clone().unwrap();
-            let result = reply("command_result", json!({"ok": true})).with_id(id);
+            let result = reply(
+                "command_result",
+                json!({"ok": true, "data": {"scanned": 4}}),
+            )
+            .with_id(id);
             module.send(&result).await.unwrap();
             let stop = module.recv(WAIT).await.unwrap();
             assert_eq!(stop.msg_type, "stop");
@@ -764,6 +789,7 @@ mod tests {
         let denied = timeout(WAIT, denied_rx).await.unwrap().unwrap();
         assert!(!denied.ok);
         assert!(denied.error.is_some());
+        assert!(denied.data.is_none());
 
         let mut args = Map::new();
         args.insert("path".to_string(), json!("/tmp/x"));
@@ -776,6 +802,7 @@ mod tests {
         command_tx.send(command).await.unwrap();
         let outcome = timeout(WAIT, ok_rx).await.unwrap().unwrap();
         assert!(outcome.ok);
+        assert_eq!(outcome.data, Some(json!({"scanned": 4})));
 
         shutdown_tx.send(true).unwrap();
         let end = timeout(WAIT, runner).await.unwrap().unwrap();

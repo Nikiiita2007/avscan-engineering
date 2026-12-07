@@ -87,40 +87,74 @@ pub fn push_finding(list: &mut Vec<Finding>, finding: Finding) {
     }
 }
 
-/// Progress of `scan.full` from the event `antivirus.progress`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScanState {
+    Running,
+    Finished,
+    Stopped,
+    Failed,
+}
+
+/// A scan snapshot from a progress event, a terminal event, or a command reply.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Progress {
-    pub state: String,
+pub struct ScanSnapshot {
+    pub id: Option<String>,
+    pub state: ScanState,
     pub scanned: u64,
     pub flagged: u64,
+    pub skipped: u64,
     pub errors: u64,
     pub seconds: f64,
+    pub partial: bool,
+    pub truncated: bool,
 }
 
-fn number(data: &Value, name: &str) -> u64 {
-    data.get(name).and_then(Value::as_u64).unwrap_or(0)
-}
-
-pub fn progress_from(event: &BusEvent) -> Option<Progress> {
-    if event.topic != "antivirus.progress" {
-        return None;
+impl ScanSnapshot {
+    pub fn from_data(data: &Value) -> Option<Self> {
+        let state = match data.get("state")?.as_str()? {
+            "running" => ScanState::Running,
+            "finished" => ScanState::Finished,
+            "stopped" => ScanState::Stopped,
+            "failed" => ScanState::Failed,
+            _ => return None,
+        };
+        let skipped = data.get("skipped").and_then(Value::as_u64).unwrap_or(0);
+        let errors = data.get("errors")?.as_u64()?;
+        let truncated = data
+            .get("truncated")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Some(Self {
+            id: data.get("id").and_then(Value::as_str).map(str::to_string),
+            state,
+            scanned: data.get("scanned")?.as_u64()?,
+            flagged: data.get("flagged")?.as_u64()?,
+            skipped,
+            errors,
+            seconds: data.get("seconds")?.as_f64()?,
+            partial: data
+                .get("partial")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || state == ScanState::Stopped
+                || skipped > 0
+                || errors > 0
+                || truncated,
+            truncated,
+        })
     }
-    let data = &event.data;
-    Some(Progress {
-        state: text_field(data, "state"),
-        scanned: number(data, "scanned"),
-        flagged: number(data, "flagged"),
-        errors: number(data, "errors"),
-        seconds: data.get("seconds").and_then(Value::as_f64).unwrap_or(0.0),
-    })
-}
 
-/// The final state (`finished` or `stopped`) from the event `antivirus.scan_done`.
-pub fn scan_done_state(event: &BusEvent) -> Option<String> {
-    if event.topic != "antivirus.scan_done" {
-        return None;
+    pub fn from_event(event: &BusEvent) -> Option<Self> {
+        match (event.topic.as_str(), Self::from_data(&event.data)?) {
+            ("antivirus.progress", snapshot) if snapshot.state == ScanState::Running => {
+                Some(snapshot)
+            }
+            ("antivirus.scan_done", snapshot) if snapshot.state != ScanState::Running => {
+                Some(snapshot)
+            }
+            _ => None,
+        }
     }
-    Some(text_field(&event.data, "state"))
 }
 
 #[derive(Default)]
@@ -214,21 +248,47 @@ mod tests {
     }
 
     #[test]
-    fn progress_and_done_are_read() {
-        let data = json!({
-            "state": "running", "scanned": 10, "flagged": 2, "errors": 1, "seconds": 3.5
-        });
-        let progress = progress_from(&event("antivirus.progress", "antivirus", data));
-        let progress = progress.unwrap();
-        assert_eq!(progress.scanned, 10);
-        assert_eq!(progress.flagged, 2);
-        assert_eq!(progress.errors, 1);
-        assert_eq!(progress.state, "running");
-        assert!(progress_from(&event("other", "", json!({}))).is_none());
-        let data = json!({"state": "finished"});
-        let done = event("antivirus.scan_done", "antivirus", data);
-        assert_eq!(scan_done_state(&done).as_deref(), Some("finished"));
-        assert!(scan_done_state(&event("a.b", "", json!({}))).is_none());
+    fn terminal_snapshot_contains_final_counters() {
+        let progress = event(
+            "antivirus.progress",
+            "antivirus",
+            json!({
+                "state": "running", "scanned": 0, "flagged": 0, "errors": 0, "seconds": 0
+            }),
+        );
+        let done = event(
+            "antivirus.scan_done",
+            "antivirus",
+            json!({
+                "state": "finished", "scanned": 10, "flagged": 2, "skipped": 1,
+                "errors": 1, "seconds": 1, "partial": true
+            }),
+        );
+        assert_eq!(ScanSnapshot::from_event(&progress).unwrap().scanned, 0);
+        let snapshot = ScanSnapshot::from_event(&done).unwrap();
+        assert_eq!(snapshot.state, ScanState::Finished);
+        assert_eq!(
+            (
+                snapshot.scanned,
+                snapshot.flagged,
+                snapshot.skipped,
+                snapshot.errors
+            ),
+            (10, 2, 1, 1)
+        );
+        assert!(snapshot.partial);
+    }
+
+    #[test]
+    fn old_snapshots_still_work_and_malformed_ones_are_rejected() {
+        let old =
+            json!({ "state": "stopped", "scanned": 10, "flagged": 2, "errors": 1, "seconds": 3.5 });
+        let snapshot = ScanSnapshot::from_data(&old).unwrap();
+        assert_eq!(snapshot.state, ScanState::Stopped);
+        assert_eq!(snapshot.skipped, 0);
+        assert!(snapshot.partial);
+        assert!(ScanSnapshot::from_data(&json!({"state": "stopped"})).is_none());
+        assert!(ScanSnapshot::from_event(&event("other", "", old)).is_none());
     }
 
     #[test]
