@@ -98,6 +98,7 @@ pub enum ScanState {
 /// A scan snapshot from a progress event, a terminal event, or a command reply.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ScanSnapshot {
+    pub id: Option<String>,
     pub state: ScanState,
     pub scanned: u64,
     pub flagged: u64,
@@ -124,6 +125,7 @@ impl ScanSnapshot {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         Some(Self {
+            id: data.get("id").and_then(Value::as_str).map(str::to_string),
             state,
             scanned: data.get("scanned")?.as_u64()?,
             flagged: data.get("flagged")?.as_u64()?,
@@ -134,6 +136,7 @@ impl ScanSnapshot {
                 .get("partial")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
+                || state == ScanState::Stopped
                 || skipped > 0
                 || errors > 0
                 || truncated,

@@ -14,6 +14,7 @@ pub struct ModuleRow {
     pub state: String,
     pub error: Option<String>,
     pub commands: Vec<String>,
+    pub scan_roots: Option<Vec<String>>,
 }
 
 #[derive(Clone)]
@@ -100,6 +101,10 @@ impl Api {
         Ok(parse_events(&value))
     }
 
+    pub fn scan_history(&self) -> Result<Value, String> {
+        self.fetch("/scans/history")
+    }
+
     /// `start` or `stop` for one module (`POST /modules/{id}/{action}`).
     pub fn module_action(&self, id: &str, action: &str) -> Result<(), String> {
         let url = format!("{}/modules/{id}/{action}", self.base);
@@ -138,6 +143,16 @@ fn parse_module(item: &Value) -> Option<ModuleRow> {
         state: state.to_string(),
         error: error.map(str::to_string),
         commands,
+        scan_roots: item
+            .get("scan_roots")
+            .and_then(Value::as_array)
+            .map(|paths| {
+                paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            }),
     })
 }
 

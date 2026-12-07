@@ -50,7 +50,7 @@ struct ModuleSpec {
     wide: bool,
 }
 
-static MODULES: [ModuleSpec; 4] = [
+static MODULES: [ModuleSpec; 7] = [
     ModuleSpec {
         id: "log_hunter",
         binary: "log-hunter",
@@ -76,6 +76,27 @@ static MODULES: [ModuleSpec; 4] = [
         id: "proc_scanner",
         binary: "proc-scanner",
         config: "{}",
+        optional: true,
+        wide: false,
+    },
+    ModuleSpec {
+        id: "integrity_monitor",
+        binary: "integrity-monitor",
+        config: r#"{ "state_dir": @STATE@, "command_roots": [@ROOTS@] }"#,
+        optional: true,
+        wide: false,
+    },
+    ModuleSpec {
+        id: "backup_verifier",
+        binary: "backup-verifier",
+        config: r#"{ "state_dir": @STATE@, "command_roots": [@ROOTS@] }"#,
+        optional: true,
+        wide: false,
+    },
+    ModuleSpec {
+        id: "windows_event_adapter",
+        binary: "windows-event-adapter",
+        config: r#"{ "state_dir": @STATE@ }"#,
         optional: true,
         wide: false,
     },
@@ -351,16 +372,32 @@ fn join_paths(paths: &[PathBuf]) -> String {
     items.join(", ")
 }
 
-fn module_config(files: &ModuleFiles, roots_json: &str) -> String {
+fn module_config(files: &ModuleFiles, roots_json: &str, data: &Path) -> String {
+    let state = data.join("modules").join(files.spec.id);
+    let config = match files.spec.config.split_once("@STATE@") {
+        Some((before, after)) => format!(
+            "{}{}{}",
+            before.replace("@ROOTS@", roots_json),
+            json_string(&state.to_string_lossy()),
+            after.replace("@ROOTS@", roots_json)
+        ),
+        None => files.spec.config.replace("@ROOTS@", roots_json),
+    };
     format!(
         "    {{\n      \"manifest\": {},\n      \"binary\": {},\n      \"config\": {}\n    }}",
         json_path(&files.manifest),
         json_path(&files.binary),
-        files.spec.config.replace("@ROOTS@", roots_json)
+        config
     )
 }
 
-fn build_config(layout: &Layout, port: u16, roots: &[PathBuf], av_roots: &[PathBuf]) -> String {
+fn build_config(
+    layout: &Layout,
+    port: u16,
+    roots: &[PathBuf],
+    av_roots: &[PathBuf],
+    data: &Path,
+) -> String {
     let roots_json = join_paths(roots);
     let all_roots: Vec<PathBuf> = roots.iter().chain(av_roots).cloned().collect();
     let wide_json = join_paths(&all_roots);
@@ -373,7 +410,7 @@ fn build_config(layout: &Layout, port: u16, roots: &[PathBuf], av_roots: &[PathB
             } else {
                 &roots_json
             };
-            module_config(files, list)
+            module_config(files, list, data)
         })
         .collect();
     format!(
@@ -542,7 +579,8 @@ pub fn prepare(options: &Options) -> Result<Prepared, String> {
             names.join(", ")
         ));
     }
-    let data = find_data_dir(options)?;
+    let data = std::path::absolute(find_data_dir(options)?)
+        .map_err(|error| format!("cannot resolve the profile folder: {error}"))?;
     fs::create_dir_all(&data).map_err(|e| format!("cannot create {}: {e}", data.display()))?;
     let token = load_or_create_token(&data)?;
 
@@ -558,7 +596,7 @@ pub fn prepare(options: &Options) -> Result<Prepared, String> {
     check_av_roots(&options.av_roots)?;
     let port = pick_port(options.port)?;
     let config_path = data.join("orchestrator.json");
-    let config = build_config(&layout, port, &roots, &options.av_roots);
+    let config = build_config(&layout, port, &roots, &options.av_roots, &data);
     fs::write(&config_path, config)
         .map_err(|e| format!("cannot write {}: {e}", config_path.display()))?;
     let modules: Vec<&'static str> = layout.active().iter().map(|m| m.spec.id).collect();
@@ -667,7 +705,7 @@ mod tests {
     fn the_config_names_the_required_modules_and_the_port() {
         let layout = Layout::new(Path::new("/opt/avscan"));
         let roots = [PathBuf::from("/data/scan")];
-        let text = build_config(&layout, 8801, &roots, &[]);
+        let text = build_config(&layout, 8801, &roots, &[], Path::new("/data/profile"));
         assert!(text.contains("\"listen\": \"127.0.0.1:8801\""));
         assert!(text.contains("/opt/avscan/bin/log-hunter"));
         assert!(text.contains("/opt/avscan/manifests/vuln_scanner.json"));
@@ -683,12 +721,29 @@ mod tests {
         let dir = TempDir::new("optional");
         let layout = Layout::new(dir.path());
         assert_eq!(layout.active().len(), 2);
-        assert_eq!(layout.skipped(), ["antivirus", "proc_scanner"]);
+        assert_eq!(
+            layout.skipped(),
+            [
+                "antivirus",
+                "proc_scanner",
+                "integrity_monitor",
+                "backup_verifier",
+                "windows_event_adapter"
+            ]
+        );
         install(&layout, "proc_scanner");
         assert_eq!(layout.active().len(), 3);
-        assert_eq!(layout.skipped(), ["antivirus"]);
+        assert_eq!(
+            layout.skipped(),
+            [
+                "antivirus",
+                "integrity_monitor",
+                "backup_verifier",
+                "windows_event_adapter"
+            ]
+        );
         let roots = [PathBuf::from("/data/scan")];
-        let text = build_config(&layout, 8802, &roots, &[]);
+        let text = build_config(&layout, 8802, &roots, &[], Path::new("/data/profile"));
         assert!(text.contains("proc-scanner"));
         assert!(text.contains("\"config\": {}"));
         assert!(!text.contains("avscan-module"));
@@ -702,7 +757,7 @@ mod tests {
         install(&layout, "antivirus");
         let roots = [PathBuf::from("/data/scan")];
         let wide = [PathBuf::from("/data/disk")];
-        let text = build_config(&layout, 8803, &roots, &wide);
+        let text = build_config(&layout, 8803, &roots, &wide, Path::new("/data/profile"));
         assert_eq!(text.matches("\"/data/disk\"").count(), 1);
         assert_eq!(text.matches("\"/data/scan\"").count(), 3);
         assert_eq!(text.matches('{').count(), text.matches('}').count());
@@ -836,7 +891,16 @@ mod tests {
         };
         let info = plan.info();
         assert_eq!(info.modules, ["log_hunter", "vuln_scanner"]);
-        assert_eq!(info.skipped, ["antivirus", "proc_scanner"]);
+        assert_eq!(
+            info.skipped,
+            [
+                "antivirus",
+                "proc_scanner",
+                "integrity_monitor",
+                "backup_verifier",
+                "windows_event_adapter"
+            ]
+        );
         assert!(info.config_path.is_file());
         assert!(info.token.len() >= MIN_TOKEN_LEN);
         assert!(info.log_path.ends_with("orchestrator.log"));

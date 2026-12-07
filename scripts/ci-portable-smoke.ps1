@@ -6,8 +6,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Join-Path ([IO.Path]::GetTempPath()) "avscan smoke $([guid]::NewGuid().ToString('N'))"
 $package = Join-Path $root 'AVScan'
-$moduleIds = @('antivirus', 'log_hunter', 'proc_scanner', 'vuln_scanner')
-$processNames = @('orchestrator', 'log-hunter', 'vuln-scanner', 'avscan-module', 'proc-scanner')
+$moduleIds = @('antivirus', 'backup_verifier', 'integrity_monitor', 'log_hunter',
+    'proc_scanner', 'vuln_scanner', 'windows_event_adapter')
+$processNames = @('orchestrator', 'log-hunter', 'vuln-scanner', 'avscan-module', 'proc-scanner',
+    'integrity-monitor', 'backup-verifier', 'windows-event-adapter')
 
 function Get-PackagedChildren {
     Get-Process -Name $processNames -ErrorAction SilentlyContinue | Where-Object {
@@ -72,12 +74,20 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
         if ($unauthenticated.StatusCode -ne 401) {
             throw "Expected 401 without a token, got $($unauthenticated.StatusCode)"
         }
+        $historyDenied = Invoke-WebRequest "$baseUrl/scans/history" -SkipHttpErrorCheck -TimeoutSec 5
+        if ($historyDenied.StatusCode -ne 401) { throw 'Scan history answered without a token' }
         $token = (Get-Content -Raw -LiteralPath (Join-Path $data 'token')).Trim()
         $headers = @{ Authorization = "Bearer $token" }
-        Wait-ForCheck 'all four expected modules to be running' {
+        Wait-ForCheck 'all expected modules to be running' {
             $modules = Invoke-RestMethod "$baseUrl/modules" -Headers $headers -TimeoutSec 5
             $running = @($modules | Where-Object state -eq 'running' | ForEach-Object id | Sort-Object)
             $modules.Count -eq $moduleIds.Count -and ($running -join ',') -ceq ($moduleIds -join ',')
+        }
+        $moduleRows = Invoke-RestMethod "$baseUrl/modules" -Headers $headers -TimeoutSec 5
+        $antivirus = $moduleRows | Where-Object id -eq 'antivirus'
+        if ($antivirus.scan_roots.Count -ne 1 -or
+            [IO.Path]::GetFullPath($antivirus.scan_roots[0]) -ne [IO.Path]::GetFullPath($scan)) {
+            throw 'The authenticated API did not report the configured scan scope'
         }
 
         $cleanReport = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.file' @{ paths = @($clean) }
@@ -91,7 +101,12 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
         }
         $null = Invoke-ModuleCommand $baseUrl $headers 'proc_scanner' 'system.audit' @{ signatures = $false }
         if ($NativeWindow) {
-            $null = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.full' @{ paths = @($scan) }
+            foreach ($invalid in '{}', '{"scope":"selected","paths":[]}', '{"paths":[null]}', '{"scope":"all","paths":[]}') {
+                $body = '{"name":"scan.full","args":' + $invalid + '}'
+                $reply = Invoke-RestMethod "$baseUrl/modules/antivirus/command" -Method Post -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 5
+                if ($reply.ok) { throw "Expected scope rejection for $invalid" }
+            }
+            $null = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.full' @{ scope = 'all' }
         }
         Wait-ForCheck 'the expected scan and audit events' {
             $events = Invoke-RestMethod "$baseUrl/events/recent?limit=500" -Headers $headers -TimeoutSec 5
@@ -113,7 +128,136 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
             return [bool]($finding -and $done)
         }
 
+        $scanHistory = Invoke-RestMethod "$baseUrl/scans/history" -Headers $headers -TimeoutSec 5
+        $expectedCount = if ($NativeWindow) { 3 } else { 2 }
+        if ($scanHistory.version -ne 1 -or $scanHistory.warning -or $scanHistory.scans.Count -ne $expectedCount) {
+            throw 'Scan history did not retain the expected terminal reports'
+        }
+        $record = $scanHistory.scans | Where-Object id -eq $partialReport.id
+        if (-not $record -or $record.scope -ne 'selected' -or $record.path_count -ne 2 -or -not $record.partial) {
+            throw 'Scan history lost the scope or counters for a partial scan'
+        }
+        $unique = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.file' @{ paths = @($scan, $clean, $clean) }
+        $uniqueCount = if ($NativeWindow) { 2 } else { 1 }
+        if ($unique.scanned -ne $uniqueCount -or $unique.path_count -ne 1) {
+            throw 'Overlapping scan targets were counted more than once'
+        }
+
+        $cancelFolder = Join-Path $scan 'cancel'
+        New-Item -ItemType Directory -Path $cancelFolder | Out-Null
+        foreach ($index in 1..16) {
+            $file = [IO.File]::Create((Join-Path $cancelFolder "file-$index.bin"))
+            try { $file.SetLength(32MB) } finally { $file.Dispose() }
+        }
+        $job = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.full' @{ scope = 'selected'
+            paths = @($cancelFolder) }
+        if ($job.state -ne 'running' -or -not $job.id) { throw 'Background scan did not return a job ID' }
+        $null = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.stop' @{ id = $job.id }
+        Wait-ForCheck 'stopped scan with partial results' {
+            $status = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.status' @{ id = $job.id }
+            if ($status.state -eq 'running') { return $false }
+            if ($status.state -ne 'stopped' -or $status.partial -ne $true -or $status.scanned -ge 16) {
+                throw 'Stopping a background scan produced a complete result'
+            }
+            $history = Invoke-RestMethod "$baseUrl/scans/history" -Headers $headers -TimeoutSec 5
+            return [bool]($history.scans | Where-Object { $_.id -eq $job.id -and $_.partial })
+        }
+        Remove-Item -LiteralPath $cancelFolder -Recurse -Force
+
+        $integrity = Join-Path $scan 'integrity'
+        $backup = Join-Path $scan 'backup'
+        New-Item -ItemType Directory -Path $integrity, $backup | Out-Null
+        $tracked = Join-Path $integrity 'tracked.txt'
+        $backupFile = Join-Path $backup 'backup.txt'
+        Set-Content -LiteralPath $tracked -Value 'original'
+        Set-Content -LiteralPath $backupFile -Value 'recover me'
+        $targets = @{ paths = @($integrity) }
+        $baseline = Invoke-ModuleCommand $baseUrl $headers 'integrity_monitor' 'integrity.baseline' $targets
+        if ($baseline.state -ne 'captured' -or $baseline.files -ne 1) { throw 'Integrity baseline was not recorded' }
+        Set-Content -LiteralPath $tracked -Value 'modified'
+        Set-Content -LiteralPath (Join-Path $integrity 'new.txt') -Value 'new'
+        $difference = Invoke-ModuleCommand $baseUrl $headers 'integrity_monitor' 'integrity.check' $targets
+        if ($difference.state -ne 'differences' -or $difference.changed -ne 1 -or $difference.added -ne 1) {
+            throw 'Integrity check did not report added and changed files'
+        }
+
+        $backupTargets = @{ paths = @($backup) }
+        foreach ($command in 'backup.catalog_background', 'backup.verify_background') {
+            $job = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' $command $backupTargets
+            if ($job.state -ne 'running' -or -not $job.job_id) { throw 'Backup job did not return an ID' }
+            $expected = if ($command -eq 'backup.catalog_background') { 'captured' } else { 'verified' }
+            Wait-ForCheck "$command to finish" {
+                $status = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' 'backup.status' @{}
+                if ($status.job_id -ne $job.job_id -or $status.state -eq 'running') { return $false }
+                if ($status.state -ne $expected) {
+                    throw "Background backup job failed: $($status | ConvertTo-Json -Compress)"
+                }
+                return $true
+            }
+        }
+        $sample = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' 'backup.restore_sample' $backupTargets
+        if ($sample.state -ne 'restored' -or $sample.files.Count -ne 1 -or
+            (Get-Content -Raw -LiteralPath (Join-Path $sample.destination 'sample-1.bin')).Trim() -ne 'recover me') {
+            throw 'Backup verification or sample restore failed'
+        }
+        Set-Content -LiteralPath $backupFile -Value 'modified backup'
+        $recheck = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' 'backup.verify' $backupTargets
+        if ($recheck.state -ne 'differences' -or $recheck.changed -ne 1) {
+            throw 'Backup verifier accepted a modified file'
+        }
+
+        Wait-ForCheck 'Windows adapter to read Application and System' {
+            try {
+                $logs = Invoke-ModuleCommand $baseUrl $headers 'windows_event_adapter' 'winlog.collect' @{}
+            } catch {
+                if ($_.Exception.Message -like '*operation in progress*') { return $false }
+                throw
+            }
+            $errors = @($logs.channels | Where-Object error)
+            if ($errors.Count -gt 0) { throw ($errors | ConvertTo-Json -Compress) }
+            $readChannels = @($logs.channels | ForEach-Object channel | Sort-Object)
+            if (($readChannels -join ',') -cne 'Application,System') { throw 'Windows adapter lost a configured channel' }
+            $checkpoints = Join-Path $data 'modules/windows_event_adapter/checkpoints.json'
+            if (-not (Test-Path -LiteralPath $checkpoints)) { return $false }
+            $events = Invoke-RestMethod "$baseUrl/events/recent?limit=500" -Headers $headers -TimeoutSec 5
+            $batches = @($events | Where-Object {
+                $_.source -eq 'windows_event_adapter' -and $_.topic -eq 'windows_event_adapter.batch' -and
+                $_.data.records.Count -gt 0
+            })
+            return $batches.Count -gt 0
+        }
+
         if ($NativeWindow) {
+            $provider = "AVScanCi-$([guid]::NewGuid().ToString('N'))"
+            foreach ($eventId in 201..344) {
+                $message = & eventcreate.exe /L APPLICATION /SO $provider /T INFORMATION /ID $eventId /D 'AVScan portable smoke event'
+                if ($LASTEXITCODE -ne 0) { throw "Could not write Windows test event ${eventId}: $message" }
+            }
+            Wait-ForCheck 'Windows adapter to deliver 144 log records in multiple batches' {
+                try {
+                    $null = Invoke-ModuleCommand $baseUrl $headers 'windows_event_adapter' 'winlog.collect' @{}
+                } catch {
+                    if ($_.Exception.Message -like '*operation in progress*') { return $false }
+                    throw
+                }
+                $events = Invoke-RestMethod "$baseUrl/events/recent?limit=500" -Headers $headers -TimeoutSec 5
+                $batches = @($events | Where-Object {
+                    $_.topic -eq 'windows_event_adapter.batch' -and $_.data.channel -eq 'Application'
+                })
+                $found = @($batches | ForEach-Object { $_.data.records } | Where-Object provider -eq $provider |
+                    ForEach-Object event_id | Sort-Object -Unique)
+                $acks = @($events | Where-Object topic -eq 'log_hunter.windows_ack' | ForEach-Object { $_.data.batch_id })
+                $matched = @($batches | Where-Object { $_.data.batch_id -in $acks -and
+                    @($_.data.records | Where-Object provider -eq $provider).Count -gt 0 })
+                return $found.Count -eq 144 -and $matched.Count -ge 3
+            }
+        }
+
+        if ($NativeWindow) {
+            $full = $scanHistory.scans | Where-Object command -eq 'scan.full'
+            if (-not $full -or $full.scope -ne 'all' -or $full.path_count -ne 1 -or $full.flagged -ne 1) {
+                throw 'Scan history lost the explicit all-roots scope'
+            }
             $childNames = Get-PackagedChildren | ForEach-Object ProcessName | Sort-Object
             if (($childNames -join ',') -cne (($processNames | Sort-Object) -join ',')) {
                 throw "Could not identify all AVScan child processes: $($childNames -join ', ')"

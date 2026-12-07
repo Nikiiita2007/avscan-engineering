@@ -26,6 +26,7 @@ use tracing::{error, info, warn};
 
 use crate::bus::{new_bus, BusEvent};
 use crate::config::Config;
+use crate::scan_history::ScanHistory;
 use crate::session::{
     CommandOutcome, Connection, HostCommand, HostError, Session, SessionEnd, Timeouts,
 };
@@ -58,6 +59,7 @@ pub struct ModuleInfo {
     pub status: ModuleStatus,
     /// Capabilities declared in the manifest; commands must use these names.
     pub capabilities: Vec<String>,
+    pub scan_roots: Option<Vec<String>>,
 }
 
 /// Why a control request (start, stop, command) was refused.
@@ -182,6 +184,7 @@ async fn run_once(
     shutdown: &mut watch::Receiver<bool>,
     commands: &mut mpsc::Receiver<HostCommand>,
     opts: &RunOptions,
+    scan_history: Option<ScanHistory>,
 ) -> Outcome {
     let mut child = match spawn(spec) {
         Ok(child) => child,
@@ -196,6 +199,7 @@ async fn run_once(
     };
     let conn = Connection::new(stdout, stdin);
     let mut session = Session::new(conn, spec.manifest.clone(), bus.clone(), opts.timeouts);
+    session.set_scan_history(scan_history);
     let started = start_unless_stopped(&mut session, &spec.config_override, shutdown).await;
     match started {
         None => {
@@ -230,9 +234,21 @@ pub async fn run_module(
     spec: ModuleSpec,
     bus: broadcast::Sender<BusEvent>,
     status: watch::Sender<ModuleStatus>,
+    shutdown: watch::Receiver<bool>,
+    commands: mpsc::Receiver<HostCommand>,
+    opts: RunOptions,
+) {
+    run_module_with_scan_history(spec, bus, status, shutdown, commands, opts, None).await;
+}
+
+async fn run_module_with_scan_history(
+    spec: ModuleSpec,
+    bus: broadcast::Sender<BusEvent>,
+    status: watch::Sender<ModuleStatus>,
     mut shutdown: watch::Receiver<bool>,
     mut commands: mpsc::Receiver<HostCommand>,
     opts: RunOptions,
+    scan_history: Option<ScanHistory>,
 ) {
     let id = spec.manifest.id.clone();
     let mut restarts: u32 = 0;
@@ -242,7 +258,15 @@ pub async fn run_module(
             return;
         }
         let _ = status.send(ModuleStatus::Starting);
-        let run = run_once(&spec, &bus, &status, &mut shutdown, &mut commands, &opts);
+        let run = run_once(
+            &spec,
+            &bus,
+            &status,
+            &mut shutdown,
+            &mut commands,
+            &opts,
+            scan_history.clone(),
+        );
         match run.await {
             Outcome::Shutdown => {
                 info!(module = %id, "module stopped");
@@ -284,17 +308,23 @@ impl ModuleEntry {
     }
 }
 
-fn launch(spec: ModuleSpec, bus: &broadcast::Sender<BusEvent>, opts: RunOptions) -> ModuleEntry {
+fn launch(
+    spec: ModuleSpec,
+    bus: &broadcast::Sender<BusEvent>,
+    opts: RunOptions,
+    scan_history: Option<ScanHistory>,
+) -> ModuleEntry {
     let (status_tx, status_rx) = watch::channel(ModuleStatus::Starting);
     let (stop_tx, stop_rx) = watch::channel(false);
     let (command_tx, command_rx) = mpsc::channel(COMMAND_QUEUE);
-    let task = run_module(
+    let task = run_module_with_scan_history(
         spec.clone(),
         bus.clone(),
         status_tx,
         stop_rx,
         command_rx,
         opts,
+        scan_history,
     );
     ModuleEntry {
         spec,
@@ -336,23 +366,37 @@ pub struct Orchestrator {
     opts: RunOptions,
     modules: Vec<ModuleEntry>,
     history: History,
+    scan_history: Option<ScanHistory>,
 }
 
 impl Orchestrator {
     /// Starts supervising every spec on its own task.
     pub fn start(specs: Vec<ModuleSpec>, opts: RunOptions) -> Self {
+        Self::start_with_scan_history(specs, opts, None)
+    }
+
+    pub fn start_with_scan_history(
+        specs: Vec<ModuleSpec>,
+        opts: RunOptions,
+        scan_history: Option<ScanHistory>,
+    ) -> Self {
         let bus = new_bus();
         let history = record_history(&bus);
         let modules = specs
             .into_iter()
-            .map(|spec| launch(spec, &bus, opts))
+            .map(|spec| launch(spec, &bus, opts, scan_history.clone()))
             .collect();
         Self {
             bus,
             opts,
             modules,
             history,
+            scan_history,
         }
+    }
+
+    pub(crate) fn scan_history(&self) -> Option<ScanHistory> {
+        self.scan_history.clone()
     }
 
     /// Subscribes to events published by all modules.
@@ -397,6 +441,18 @@ impl Orchestrator {
             id: m.spec.manifest.id.clone(),
             status: m.status.borrow().clone(),
             capabilities: m.spec.manifest.capabilities.clone(),
+            scan_roots: (m.spec.manifest.id == "antivirus").then(|| {
+                m.spec
+                    .config_override
+                    .get("command_roots")
+                    .or_else(|| m.spec.manifest.config.get("command_roots"))
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_string)
+                    .collect()
+            }),
         };
         self.modules.iter().map(info).collect()
     }
@@ -415,12 +471,13 @@ impl Orchestrator {
     pub fn start_module(&mut self, id: &str) -> Result<(), ControlError> {
         let bus = self.bus.clone();
         let opts = self.opts;
+        let scan_history = self.scan_history.clone();
         let entry = self.entry_mut(id)?;
         if entry.is_active() {
             return Err(ControlError::AlreadyRunning);
         }
         let spec = entry.spec.clone();
-        *entry = launch(spec, &bus, opts);
+        *entry = launch(spec, &bus, opts, scan_history);
         Ok(())
     }
 

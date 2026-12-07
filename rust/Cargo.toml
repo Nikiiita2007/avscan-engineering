@@ -4,6 +4,7 @@ members = [
     "crates/avscan-protocol",
     "crates/avscan-manifest",
     "crates/avscan-module-kit",
+    "crates/avscan-maintenance",
     "crates/orchestrator",
     "crates/vuln-scanner",
     "crates/net-analyzer",

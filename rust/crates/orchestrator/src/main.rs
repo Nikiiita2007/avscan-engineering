@@ -14,6 +14,7 @@ use avscan_orchestrator::cli::{Cli, Command};
 use avscan_orchestrator::client;
 use avscan_orchestrator::config::Config;
 use avscan_orchestrator::hosted::{split_hosted, HostedRunner};
+use avscan_orchestrator::scan_history::ScanHistory;
 use avscan_orchestrator::supervisor::{load_specs, Orchestrator, RunOptions};
 use avscan_orchestrator::ui;
 
@@ -58,7 +59,9 @@ async fn main() -> Result<()> {
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
     info!(address = %listener.local_addr()?, "Authenticated HTTP API listening");
-    let orchestrator = Orchestrator::start(specs, RunOptions::default());
+    let history = ScanHistory::beside_config(&cli.config);
+    let orchestrator =
+        Orchestrator::start_with_scan_history(specs, RunOptions::default(), Some(history));
     let hosted = HostedRunner::start(hosted, RunOptions::default());
     let shared = Arc::new(Mutex::new(orchestrator));
     let routes = api::router_with_token(Arc::clone(&shared), Some(token));

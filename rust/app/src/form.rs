@@ -2,6 +2,7 @@
 
 use crate::api::ModuleRow;
 use serde_json::{Map, Value};
+use std::path::Path;
 
 /// The name of the argument that holds the paths. It can be changed in the form, because the
 /// modules do not describe their arguments yet.
@@ -27,6 +28,25 @@ pub fn build_args(arg_name: &str, paths: &str) -> Value {
         map.insert(name.to_string(), Value::Array(list));
     }
     Value::Object(map)
+}
+
+pub fn selected_scan_args(input: &str) -> Result<Value, &'static str> {
+    let paths = build_args("paths", input);
+    let list = paths
+        .get("paths")
+        .and_then(Value::as_array)
+        .ok_or("Укажите хотя бы один путь.")?;
+    if list.len() > 256 {
+        return Err("За один запуск можно указать до 256 путей.");
+    }
+    if list
+        .iter()
+        .filter_map(Value::as_str)
+        .any(|path| path.len() > 4096 || !Path::new(path).is_absolute())
+    {
+        return Err("Используйте полные абсолютные пути.");
+    }
+    Ok(paths)
 }
 
 #[derive(Default)]
@@ -73,6 +93,7 @@ mod tests {
             state: "running".to_string(),
             error: None,
             commands: commands.iter().map(|name| (*name).to_string()).collect(),
+            scan_roots: None,
         }
     }
 
@@ -80,6 +101,19 @@ mod tests {
     fn paths_become_a_list_one_per_line() {
         let args = build_args("paths", " /a/one \n\n/b/two\r\n");
         assert_eq!(args, json!({"paths": ["/a/one", "/b/two"]}));
+    }
+
+    #[test]
+    fn selected_scope_rejects_empty_relative_and_oversized_input() {
+        assert!(selected_scan_args("  \n").is_err());
+        assert!(selected_scan_args("a/relative").is_err());
+        let absolute = std::env::temp_dir()
+            .join("avscan-test")
+            .display()
+            .to_string();
+        assert!(selected_scan_args(&absolute).is_ok());
+        let many = vec![absolute; 257].join("\n");
+        assert!(selected_scan_args(&many).is_err());
     }
 
     #[test]
