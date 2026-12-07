@@ -206,7 +206,7 @@ impl Context {
         let message = match result {
             Ok(data) => {
                 let mut message = result_message(self.module.id(), id, true, None);
-                message.payload["data"] = data;
+                message.payload.insert("data".to_string(), data);
                 message
             }
             Err(error) => result_message(self.module.id(), id, false, Some(&format!("{error:#}"))),

@@ -100,11 +100,14 @@ name = "avscan-maintenance"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "avscan-manifest",
  "avscan-module-kit",
+ "avscan-orchestrator",
  "avscan-protocol",
  "serde",
  "serde_json",
  "sha2",
+ "tokio",
  "windows-sys",
 ]
 
