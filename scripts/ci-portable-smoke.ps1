@@ -67,8 +67,10 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
         }
         $page = Invoke-WebRequest "$baseUrl/ui" -TimeoutSec 5
         if ($page.StatusCode -ne 200 -or $page.Content -notmatch 'AVScan') { throw 'Invalid panel page' }
-        $null = Invoke-WebRequest "$baseUrl/modules" -SkipHttpErrorCheck -StatusCodeVariable httpStatus -TimeoutSec 5
-        if ($httpStatus -ne 401) { throw "Expected 401 without a token, got $httpStatus" }
+        $unauthenticated = Invoke-WebRequest "$baseUrl/modules" -SkipHttpErrorCheck -TimeoutSec 5
+        if ($unauthenticated.StatusCode -ne 401) {
+            throw "Expected 401 without a token, got $($unauthenticated.StatusCode)"
+        }
         $token = (Get-Content -Raw -LiteralPath (Join-Path $data 'token')).Trim()
         $headers = @{ Authorization = "Bearer $token" }
         Wait-ForCheck 'all four expected modules to be running' {
@@ -102,6 +104,10 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
         }
 
         if ($NativeWindow) {
+            $childNames = Get-PackagedChildren | ForEach-Object ProcessName | Sort-Object
+            if (($childNames -join ',') -cne (($processNames | Sort-Object) -join ',')) {
+                throw "Could not identify all AVScan child processes: $($childNames -join ', ')"
+            }
             Wait-ForCheck 'the AVScan window to become available' {
                 $process.Refresh()
                 $process.MainWindowHandle -ne [IntPtr]::Zero
