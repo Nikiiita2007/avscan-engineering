@@ -72,12 +72,20 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
         if ($unauthenticated.StatusCode -ne 401) {
             throw "Expected 401 without a token, got $($unauthenticated.StatusCode)"
         }
+        $historyDenied = Invoke-WebRequest "$baseUrl/scans/history" -SkipHttpErrorCheck -TimeoutSec 5
+        if ($historyDenied.StatusCode -ne 401) { throw 'Scan history answered without a token' }
         $token = (Get-Content -Raw -LiteralPath (Join-Path $data 'token')).Trim()
         $headers = @{ Authorization = "Bearer $token" }
         Wait-ForCheck 'all four expected modules to be running' {
             $modules = Invoke-RestMethod "$baseUrl/modules" -Headers $headers -TimeoutSec 5
             $running = @($modules | Where-Object state -eq 'running' | ForEach-Object id | Sort-Object)
             $modules.Count -eq $moduleIds.Count -and ($running -join ',') -ceq ($moduleIds -join ',')
+        }
+        $moduleRows = Invoke-RestMethod "$baseUrl/modules" -Headers $headers -TimeoutSec 5
+        $antivirus = $moduleRows | Where-Object id -eq 'antivirus'
+        if ($antivirus.scan_roots.Count -ne 1 -or
+            [IO.Path]::GetFullPath($antivirus.scan_roots[0]) -ne [IO.Path]::GetFullPath($scan)) {
+            throw 'The authenticated API did not report the configured scan scope'
         }
 
         $cleanReport = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.file' @{ paths = @($clean) }
@@ -91,7 +99,12 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
         }
         $null = Invoke-ModuleCommand $baseUrl $headers 'proc_scanner' 'system.audit' @{ signatures = $false }
         if ($NativeWindow) {
-            $null = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.full' @{ paths = @($scan) }
+            foreach ($invalid in '{}', '{"scope":"selected","paths":[]}', '{"paths":[null]}', '{"scope":"all","paths":[]}') {
+                $body = '{"name":"scan.full","args":' + $invalid + '}'
+                $reply = Invoke-RestMethod "$baseUrl/modules/antivirus/command" -Method Post -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 5
+                if ($reply.ok) { throw "Expected scope rejection for $invalid" }
+            }
+            $null = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.full' @{ scope = 'all' }
         }
         Wait-ForCheck 'the expected scan and audit events' {
             $events = Invoke-RestMethod "$baseUrl/events/recent?limit=500" -Headers $headers -TimeoutSec 5
@@ -113,7 +126,20 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
             return [bool]($finding -and $done)
         }
 
+        $scanHistory = Invoke-RestMethod "$baseUrl/scans/history" -Headers $headers -TimeoutSec 5
+        $expectedCount = if ($NativeWindow) { 3 } else { 2 }
+        if ($scanHistory.version -ne 1 -or $scanHistory.warning -or $scanHistory.scans.Count -ne $expectedCount) {
+            throw 'Scan history did not retain the expected terminal reports'
+        }
+        $record = $scanHistory.scans | Where-Object id -eq $partialReport.id
+        if (-not $record -or $record.scope -ne 'selected' -or $record.path_count -ne 2 -or -not $record.partial) {
+            throw 'Scan history lost the scope or counters for a partial scan'
+        }
         if ($NativeWindow) {
+            $full = $scanHistory.scans | Where-Object command -eq 'scan.full'
+            if (-not $full -or $full.scope -ne 'all' -or $full.path_count -ne 1 -or $full.flagged -ne 1) {
+                throw 'Scan history lost the explicit all-roots scope'
+            }
             $childNames = Get-PackagedChildren | ForEach-Object ProcessName | Sort-Object
             if (($childNames -join ',') -cne (($processNames | Sort-Object) -join ',')) {
                 throw "Could not identify all AVScan child processes: $($childNames -join ', ')"

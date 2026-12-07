@@ -228,6 +228,23 @@
     select.replaceChildren(...caps.map((c) => h('option', { value: c, text: c })));
     if (caps.includes(previous)) select.value = previous;
     if (m && !argTouched) $('chk-arg').value = m.id.includes('net') ? 'pcap_paths' : 'paths';
+    updateScanScope();
+  }
+
+  function updateScanScope() {
+    const module = state.modules.find((m) => m.id === $('chk-module').value);
+    const name = $('chk-command').value;
+    const antivirus = module && module.id === 'antivirus';
+    const full = antivirus && name === 'scan.full';
+    const all = full && $('chk-scope').value === 'all';
+    $('chk-scope-label').hidden = !full;
+    $('chk-arg-label').hidden = Boolean(antivirus);
+    $('chk-paths-label').hidden = Boolean(all || (antivirus && name === 'scan.stop'));
+    $('chk-roots').hidden = !all;
+    if (all) {
+      const roots = module.scan_roots || [];
+      setText('chk-roots', roots.length ? roots.join(NL) : 'Список разрешённых папок недоступен или пуст.');
+    }
   }
 
   function openCheck(id) {
@@ -245,7 +262,26 @@
     const lines = $('chk-paths').value.split(NL).map((s) => s.trim()).filter(Boolean);
     const argName = $('chk-arg').value.trim();
     const args = {};
-    if (lines.length && argName) args[argName] = lines;
+    if (id === 'antivirus' && (name === 'scan.full' || name === 'scan.file')) {
+      const all = name === 'scan.full' && $('chk-scope').value === 'all';
+      if (all) {
+        const module = state.modules.find((m) => m.id === id);
+        if (!module || !module.scan_roots || !module.scan_roots.length) {
+          say('Список разрешённых папок недоступен или пуст.');
+          return;
+        }
+        args.scope = 'all';
+      } else {
+        if (!lines.length || lines.length > 256) {
+          say('Укажите от 1 до 256 абсолютных путей.');
+          return;
+        }
+        args.paths = lines;
+        if (name === 'scan.full') args.scope = 'selected';
+      }
+    } else if (!(id === 'antivirus' && name === 'scan.stop') && lines.length && argName) {
+      args[argName] = lines;
+    }
     checkAbort = new AbortController();
     $('chk-run').disabled = true;
     $('chk-cancel').hidden = false;
@@ -542,6 +578,8 @@
       if (checkAbort) checkAbort.abort();
     });
     $('chk-module').addEventListener('change', fillCommands);
+    $('chk-command').addEventListener('change', updateScanScope);
+    $('chk-scope').addEventListener('change', updateScanScope);
     $('chk-arg').addEventListener('input', () => {
       argTouched = true;
     });

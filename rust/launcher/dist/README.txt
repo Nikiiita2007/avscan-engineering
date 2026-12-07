@@ -51,7 +51,7 @@ avscan-launcher.exe и панель в браузере, как описано �
 C:\Users\ВАШЕ_ИМЯ\AVScan-Scan. Другие папки: avscan-launcher.exe --root C:\путь\к\папке
 (ключ можно повторять) или переменная AVSCAN_ROOTS (список через точку с запятой).
 Для полной проверки диска: avscan-launcher.exe --av-root C:\ , затем в панели команда
-scan.full модуля antivirus с пустым полем путей. Подробнее: docs/FULL_SCAN.md.
+scan.full модуля antivirus с областью «Все разрешённые папки». Подробнее: docs/FULL_SCAN.md.
 
 Полезные ключи
 --------------

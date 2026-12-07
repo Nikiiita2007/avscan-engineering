@@ -6,6 +6,7 @@ mod app;
 mod events;
 mod findings;
 mod form;
+mod history;
 mod text;
 mod theme;
 mod tray;

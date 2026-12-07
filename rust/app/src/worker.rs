@@ -2,6 +2,7 @@
 
 use crate::api::{Api, ModuleRow};
 use crate::events::{self, BusEvent};
+use crate::history::{self, HistoryPage};
 use crate::text;
 
 use avscan_launcher as launcher;
@@ -56,6 +57,8 @@ pub enum Event {
     Bus(BusEvent),
     /// The events the orchestrator remembers, oldest first.
     History(Vec<BusEvent>),
+    ScanHistory(Result<HistoryPage, String>),
+    ExportedHistory(Result<PathBuf, String>),
     Lagged(u64),
     Stream(String),
     CommandDone(Done),
@@ -64,6 +67,8 @@ pub enum Event {
 pub enum Command {
     Module { id: String, action: &'static str },
     Run(Request),
+    ScanHistory,
+    ExportHistory,
     Stop,
 }
 
@@ -222,6 +227,27 @@ fn run(
                 let tx = tx.clone();
                 let ctx = ctx.clone();
                 thread::spawn(move || run_command(&api, &tx, &ctx, request));
+            }
+            Ok(action @ (Command::ScanHistory | Command::ExportHistory)) => {
+                let api = api.clone();
+                let tx = tx.clone();
+                let ctx = ctx.clone();
+                let data_dir = link.log_path.parent().map(Path::to_path_buf);
+                thread::spawn(move || {
+                    let result = api.scan_history();
+                    let event = if matches!(action, Command::ExportHistory) {
+                        Event::ExportedHistory(result.and_then(|value| {
+                            HistoryPage::from_value(&value)?;
+                            let directory = data_dir
+                                .as_deref()
+                                .ok_or_else(|| "Папка профиля недоступна.".to_string())?;
+                            history::export(directory, &value).map_err(|error| error.to_string())
+                        }))
+                    } else {
+                        Event::ScanHistory(result.and_then(|value| HistoryPage::from_value(&value)))
+                    };
+                    emit(&tx, &ctx, event);
+                });
             }
             Err(RecvTimeoutError::Timeout) => {}
         }

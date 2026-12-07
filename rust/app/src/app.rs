@@ -4,7 +4,8 @@
 use crate::api::ModuleRow;
 use crate::events::BusEvent;
 use crate::findings::{self, Filter, Finding, ScanSnapshot, ScanState, Severity};
-use crate::form::{build_args, default_arg, Form};
+use crate::form::{default_arg, selected_scan_args, Form};
+use crate::history::HistoryPage;
 use crate::text;
 use crate::theme::{self, ACCENT, AMBER, BLUE, GREEN, MUTED, ORANGE, RED};
 use crate::tray::{Tray, TrayAction};
@@ -13,6 +14,7 @@ use crate::worker::{Command, Done, Event, Request, Worker};
 use avscan_launcher as launcher;
 use eframe::egui;
 use serde_json::{json, Value};
+use std::path::PathBuf;
 use std::time::Duration;
 
 fn state_text(state: &str) -> &str {
@@ -68,6 +70,13 @@ enum Tab {
     Modules,
     Check,
     Findings,
+    History,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ScopeChoice {
+    Selected,
+    All,
 }
 
 #[derive(Default)]
@@ -101,6 +110,13 @@ pub struct App {
     tab: Tab,
     form: Form,
     scan_paths: String,
+    scan_scope: ScopeChoice,
+    scan_history: Option<HistoryPage>,
+    history_loading: bool,
+    history_dirty: bool,
+    history_error: Option<String>,
+    exporting: bool,
+    export_status: Option<Result<PathBuf, String>>,
     running: u32,
     note: Option<(bool, String)>,
     findings: Vec<Finding>,
@@ -132,6 +148,13 @@ impl App {
             tab: Tab::Check,
             form: Form::default(),
             scan_paths: String::new(),
+            scan_scope: ScopeChoice::Selected,
+            scan_history: None,
+            history_loading: false,
+            history_dirty: false,
+            history_error: None,
+            exporting: false,
+            export_status: None,
             running: 0,
             note: None,
             findings: Vec::new(),
@@ -161,6 +184,12 @@ impl App {
         self.full_scan = None;
         self.full_requested = false;
         self.cancel_requested = false;
+        self.scan_history = None;
+        self.history_loading = false;
+        self.history_dirty = false;
+        self.history_error = None;
+        self.exporting = false;
+        self.export_status = None;
         self.stream.clear();
         self.note = None;
         self.running = 0;
@@ -275,6 +304,9 @@ impl App {
                 self.summary = Some(summary);
                 if !matches!(self.phase, Phase::Stopping) {
                     self.phase = Phase::Running;
+                    if self.tab == Tab::History {
+                        self.refresh_history();
+                    }
                 }
             }
             Event::Modules(list) => {
@@ -286,12 +318,31 @@ impl App {
             Event::Failed(text) => {
                 self.phase = Phase::Failed(text);
                 self.worker = None;
+                self.history_loading = false;
+                self.exporting = false;
             }
             Event::Stopped => {
                 self.phase = Phase::Stopped;
                 self.worker = None;
+                self.history_loading = false;
+                self.exporting = false;
             }
-            Event::Bus(event) => self.take_event(&event, true),
+            Event::Bus(event) => {
+                if self.tab == Tab::History
+                    && event.source == "antivirus"
+                    && matches!(
+                        event.topic.as_str(),
+                        "antivirus.scan_report" | "antivirus.scan_done"
+                    )
+                {
+                    if self.history_loading {
+                        self.history_dirty = true;
+                    } else {
+                        self.refresh_history();
+                    }
+                }
+                self.take_event(&event, true);
+            }
             Event::History(list) => {
                 // A snapshot from the live stream takes precedence over startup history.
                 let update_scan = self.full_scan.is_none();
@@ -300,7 +351,29 @@ impl App {
                 }
             }
             Event::Lagged(count) => self.stream = format!("{}: {count}", text::LAGGED),
-            Event::Stream(text) => self.stream = text,
+            Event::Stream(text) => {
+                if self.tab == Tab::History && text == text::STREAM_OK {
+                    self.refresh_history();
+                }
+                self.stream = text;
+            }
+            Event::ScanHistory(result) => {
+                self.history_loading = false;
+                match result {
+                    Ok(page) => {
+                        self.scan_history = Some(page);
+                        self.history_error = None;
+                    }
+                    Err(error) => self.history_error = Some(error),
+                }
+                if std::mem::take(&mut self.history_dirty) && self.tab == Tab::History {
+                    self.refresh_history();
+                }
+            }
+            Event::ExportedHistory(result) => {
+                self.exporting = false;
+                self.export_status = Some(result);
+            }
             Event::CommandDone(done) => self.finish_command(done),
         }
     }
@@ -394,65 +467,139 @@ impl App {
                 ui.set_width(ui.available_width());
                 ui.heading("Запустить проверку");
                 let dropped = ui.input(|input| input.raw.dropped_files.clone());
-                for file in dropped {
-                    if !self.scan_paths.is_empty() && !self.scan_paths.ends_with('\n') {
-                        self.scan_paths.push('\n');
+                if !dropped.is_empty() {
+                    self.scan_scope = ScopeChoice::Selected;
+                    for file in dropped {
+                        if !self.scan_paths.is_empty() && !self.scan_paths.ends_with('\n') {
+                            self.scan_paths.push('\n');
+                        }
+                        self.scan_paths.push_str(&file.path().to_string_lossy());
                     }
-                    self.scan_paths.push_str(&file.path().to_string_lossy());
                 }
-                let paths_label = ui.label("Файлы и папки");
-                ui.add(
-                    egui::TextEdit::multiline(&mut self.scan_paths)
-                        .desired_width(f32::INFINITY)
-                        .desired_rows(3)
-                        .hint_text(r"C:\Users\Имя\AVScan-Scan\файл.txt"),
-                )
-                .labelled_by(paths_label.id);
-                ui.colored_label(
-                    MUTED,
-                    "Перетащите файлы сюда или введите по одному пути в строке.",
+                ui.strong("Область проверки");
+                ui.radio_value(
+                    &mut self.scan_scope,
+                    ScopeChoice::Selected,
+                    "Выбранные файлы и папки",
                 );
-                let args = build_args("paths", &self.scan_paths);
-                let enabled = self.supports_scan("scan.file") && self.running == 0;
-                let file = ui.add_enabled(
-                    enabled && args.get("paths").is_some(),
-                    theme::primary("Проверить выбранное"),
+                ui.radio_value(
+                    &mut self.scan_scope,
+                    ScopeChoice::All,
+                    "Все разрешённые папки",
                 );
-                if file.clicked() {
-                    return Some(Action::Run("antivirus".into(), "scan.file".into(), args));
+
+                let roots = self
+                    .modules
+                    .iter()
+                    .find(|row| row.id == "antivirus")
+                    .and_then(|row| row.scan_roots.as_deref());
+                let can_start = self.running == 0;
+                let can_background = self.supports_scan("scan.full")
+                    && can_start
+                    && !self.full_requested
+                    && !self.full_is_running();
+                match self.scan_scope {
+                    ScopeChoice::Selected => {
+                        let label = ui.label("Абсолютные пути, по одному в строке");
+                        ui.add(
+                            egui::TextEdit::multiline(&mut self.scan_paths)
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(3)
+                                .hint_text(r"C:\Users\Имя\AVScan-Scan\файл.txt"),
+                        )
+                        .labelled_by(label.id);
+                        ui.colored_label(MUTED, "Можно перетащить файлы и папки в окно.");
+                        let selection = selected_scan_args(&self.scan_paths);
+                        if let Ok(args) = selection {
+                            let count = args["paths"].as_array().map_or(0, Vec::len);
+                            ui.small(format!("Выбрано путей: {count}"));
+                            let mut action = None;
+                            ui.horizontal_wrapped(|ui| {
+                                if ui
+                                    .add_enabled(
+                                        can_start && self.supports_scan("scan.file"),
+                                        theme::primary("Проверить выбранное"),
+                                    )
+                                    .clicked()
+                                {
+                                    action = Some(Action::Run(
+                                        "antivirus".into(),
+                                        "scan.file".into(),
+                                        args.clone(),
+                                    ));
+                                }
+                                if ui
+                                    .add_enabled(
+                                        can_background,
+                                        egui::Button::new("Запустить в фоне"),
+                                    )
+                                    .clicked()
+                                {
+                                    let mut args = args;
+                                    args["scope"] = json!("selected");
+                                    action = Some(Action::Run(
+                                        "antivirus".into(),
+                                        "scan.full".into(),
+                                        args,
+                                    ));
+                                }
+                            });
+                            if action.is_some() {
+                                return action;
+                            }
+                        } else if let Err(error) = selection {
+                            ui.colored_label(
+                                if self.scan_paths.trim().is_empty() {
+                                    MUTED
+                                } else {
+                                    AMBER
+                                },
+                                error,
+                            );
+                        }
+                    }
+                    ScopeChoice::All => {
+                        let has_roots = roots.is_some_and(|paths| !paths.is_empty());
+                        if let Some(paths) = roots.filter(|paths| !paths.is_empty()) {
+                            ui.small(format!("Разрешено папок: {}", paths.len()));
+                            egui::ScrollArea::vertical()
+                                .id_salt("antivirus_roots")
+                                .max_height(105.0)
+                                .show(ui, |ui| {
+                                    for path in paths {
+                                        ui.add(egui::Label::new(path).wrap().selectable(true));
+                                    }
+                                });
+                        } else {
+                            ui.colored_label(
+                                AMBER,
+                                "Список разрешённых папок недоступен или пуст.",
+                            );
+                        }
+                        if ui
+                            .add_enabled(
+                                can_background && has_roots,
+                                theme::primary("Проверить все указанные папки"),
+                            )
+                            .clicked()
+                        {
+                            return Some(Action::Run(
+                                "antivirus".into(),
+                                "scan.full".into(),
+                                json!({"scope":"all"}),
+                            ));
+                        }
+                    }
                 }
-                ui.separator();
-                ui.strong("Фоновая проверка");
-                ui.colored_label(
-                    MUTED,
-                    "Проверяет все папки, разрешённые для модуля antivirus.",
-                );
                 if self.full_is_running() {
                     let enabled = self.supports_scan("scan.stop") && !self.cancel_requested;
                     if ui
-                        .add_enabled(enabled, egui::Button::new("Остановить проверку"))
+                        .add_enabled(enabled, egui::Button::new("Остановить фоновую проверку"))
                         .clicked()
                     {
                         return Some(Action::Run(
                             "antivirus".into(),
                             "scan.stop".into(),
-                            json!({}),
-                        ));
-                    }
-                } else {
-                    let enabled = self.supports_scan("scan.full")
-                        && !self.full_requested
-                        && self.running == 0;
-                    if ui
-                        .add_enabled(
-                            enabled,
-                            egui::Button::new("Проверить все разрешённые папки"),
-                        )
-                        .clicked()
-                    {
-                        return Some(Action::Run(
-                            "antivirus".into(),
-                            "scan.full".into(),
                             json!({}),
                         ));
                     }
@@ -651,25 +798,56 @@ impl App {
                     }
                 });
         });
-        ui.horizontal_wrapped(|ui| {
-            ui.label(text::ARG_NAME);
-            ui.text_edit_singleline(&mut self.form.arg_name);
-        });
-        ui.label(text::PATHS);
-        ui.add(egui::TextEdit::multiline(&mut self.form.paths).desired_rows(2));
+        let antivirus = self.form.module == "antivirus";
+        let selected_scan =
+            antivirus && matches!(self.form.command.as_str(), "scan.file" | "scan.full");
+        let stop_scan = antivirus && self.form.command == "scan.stop";
+        if !selected_scan && !stop_scan {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(text::ARG_NAME);
+                ui.text_edit_singleline(&mut self.form.arg_name);
+            });
+        }
+        if !stop_scan {
+            let label = ui.label(text::PATHS);
+            ui.add(egui::TextEdit::multiline(&mut self.form.paths).desired_rows(2))
+                .labelled_by(label.id);
+        }
+        let args = if selected_scan {
+            if self.form.command == "scan.full" {
+                ui.small("Здесь проверяются выбранные пути. Для всех папок выберите соответствующую область выше.");
+            }
+            match selected_scan_args(&self.form.paths) {
+                Ok(mut args) => {
+                    if self.form.command == "scan.full" {
+                        args["scope"] = json!("selected");
+                    }
+                    Some(args)
+                }
+                Err(error) => {
+                    ui.colored_label(MUTED, error);
+                    None
+                }
+            }
+        } else if stop_scan {
+            Some(json!({}))
+        } else {
+            Some(self.form.args())
+        };
         let ready = matches!(self.phase, Phase::Running)
             && self.running == 0
-            && !self.form.command.is_empty();
+            && !self.form.command.is_empty()
+            && args.is_some();
         let mut action = None;
         ui.horizontal_wrapped(|ui| {
-            if ui
+            let clicked = ui
                 .add_enabled(ready, egui::Button::new(text::SEND))
-                .clicked()
-            {
+                .clicked();
+            if let (true, Some(args)) = (clicked, args) {
                 action = Some(Action::Run(
                     self.form.module.clone(),
                     self.form.command.clone(),
-                    self.form.args(),
+                    args,
                 ));
             }
             if self.running > 0 {
@@ -778,11 +956,125 @@ impl App {
         }
     }
 
+    fn refresh_history(&mut self) {
+        if self.history_loading {
+            return;
+        }
+        if let Some(worker) = &self.worker {
+            self.history_loading = true;
+            worker.send(Command::ScanHistory);
+        }
+    }
+
+    fn draw_scan_history(&mut self, ui: &mut egui::Ui) {
+        let connected = matches!(self.phase, Phase::Running) && self.worker.is_some();
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("История проверок");
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        connected && !self.history_loading,
+                        egui::Button::new("Обновить"),
+                    )
+                    .clicked()
+                {
+                    self.refresh_history();
+                }
+                let has_records = self
+                    .scan_history
+                    .as_ref()
+                    .is_some_and(|page| !page.scans.is_empty());
+                if ui
+                    .add_enabled(
+                        connected && has_records && !self.exporting,
+                        theme::primary("Экспорт JSON"),
+                    )
+                    .clicked()
+                {
+                    if let Some(worker) = &self.worker {
+                        self.exporting = true;
+                        self.export_status = None;
+                        worker.send(Command::ExportHistory);
+                    }
+                }
+                if self.history_loading || self.exporting {
+                    ui.spinner();
+                }
+            });
+            if let Some(result) = &self.export_status {
+                match result {
+                    Ok(path) => {
+                        ui.colored_label(GREEN, "История сохранена");
+                        ui.add(
+                            egui::Label::new(path.to_string_lossy())
+                                .wrap()
+                                .selectable(true),
+                        );
+                    }
+                    Err(error) => {
+                        ui.colored_label(RED, format!("Не удалось сохранить экспорт: {error}"));
+                    }
+                }
+            }
+            if let Some(error) = &self.history_error {
+                ui.colored_label(RED, format!("Не удалось обновить историю: {error}"));
+            }
+            let Some(page) = &self.scan_history else {
+                if !connected {
+                    ui.colored_label(MUTED, "История загрузится при подключении к оркестратору.");
+                }
+                return;
+            };
+            if page.warning {
+                ui.colored_label(AMBER, "Часть истории не удалось сохранить или прочитать.");
+            }
+            ui.small(format!(
+                "Записей: {}. Хранятся последние {} проверок.",
+                page.scans.len(),
+                page.limit
+            ));
+            if page.scans.is_empty() {
+                ui.colored_label(MUTED, "Завершённых проверок пока нет.");
+            }
+            for entry in &page.scans {
+                let method = if entry.command == "scan.full" {
+                    "Фоновая"
+                } else {
+                    "Обычная"
+                };
+                let result = scan_status(&entry.snapshot).0;
+                let date = entry.started_at.trim_end_matches('Z').replace('T', " ");
+                let label = format!("{date} UTC  ·  {method}  ·  {result}");
+                egui::CollapsingHeader::new(label)
+                    .id_salt(&entry.id)
+                    .show(ui, |ui| {
+                        let scope = if entry.all_roots {
+                            "Все разрешённые папки"
+                        } else {
+                            "Выбранные пути"
+                        };
+                        ui.strong(format!("{scope} ({})", entry.path_count));
+                        for path in &entry.paths {
+                            ui.add(egui::Label::new(path).wrap().selectable(true));
+                        }
+                        let omitted = entry.path_count.saturating_sub(entry.paths.len() as u64);
+                        if omitted > 0 {
+                            ui.small(format!("Путей без сохранённого имени: {omitted}"));
+                        }
+                        show_snapshot(ui, &entry.snapshot);
+                    });
+            }
+        });
+    }
+
     fn draw_tabs(&mut self, ui: &mut egui::Ui) {
         let findings = format!("{} ({})", text::TAB_FINDINGS, self.findings.len());
+        let previous = self.tab;
         ui.horizontal_wrapped(|ui| {
             for (tab, label) in [
                 (Tab::Check, text::TAB_CHECK),
+                (Tab::History, "История"),
                 (Tab::Findings, findings.as_str()),
                 (Tab::Modules, text::TAB_MODULES),
             ] {
@@ -795,6 +1087,9 @@ impl App {
                 ui.selectable_value(&mut self.tab, tab, text);
             }
         });
+        if self.tab == Tab::History && previous != self.tab {
+            self.refresh_history();
+        }
     }
 
     fn draw(&mut self, ui: &mut egui::Ui) -> Option<Action> {
@@ -820,6 +1115,10 @@ impl App {
             .show(ui, |ui| match self.tab {
                 Tab::Modules => self.draw_modules_tab(ui),
                 Tab::Check => self.draw_check(ui),
+                Tab::History => {
+                    self.draw_scan_history(ui);
+                    None
+                }
                 Tab::Findings => {
                     theme::card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -841,18 +1140,25 @@ fn show_pending(ui: &mut egui::Ui, label: &str) {
     });
 }
 
-fn show_snapshot(ui: &mut egui::Ui, scan: &ScanSnapshot) {
+fn scan_status(scan: &ScanSnapshot) -> (&'static str, egui::Color32) {
     match scan.state {
-        ScanState::Running => show_pending(ui, "Проверка выполняется"),
-        ScanState::Stopped => theme::status(ui, "Проверка остановлена", AMBER),
-        ScanState::Failed => theme::status(ui, "Проверка прервана ошибкой", RED),
+        ScanState::Running => ("Проверка выполняется", BLUE),
+        ScanState::Stopped => ("Проверка остановлена", AMBER),
+        ScanState::Failed => ("Проверка прервана ошибкой", RED),
         ScanState::Finished if scan.scanned == 0 && scan.errors > 0 => {
-            theme::status(ui, "Не удалось полностью проверить ни одного файла", RED);
+            ("Не удалось полностью проверить ни одного файла", RED)
         }
-        ScanState::Finished if scan.partial => {
-            theme::status(ui, "Проверка завершена частично", AMBER);
-        }
-        ScanState::Finished => theme::status(ui, "Проверка завершена", BLUE),
+        ScanState::Finished if scan.partial => ("Проверка завершена частично", AMBER),
+        ScanState::Finished => ("Проверка завершена", BLUE),
+    }
+}
+
+fn show_snapshot(ui: &mut egui::Ui, scan: &ScanSnapshot) {
+    let (label, color) = scan_status(scan);
+    if scan.state == ScanState::Running {
+        show_pending(ui, label);
+    } else {
+        theme::status(ui, label, color);
     }
     ui.horizontal_wrapped(|ui| {
         for (label, value, color) in [
@@ -888,7 +1194,7 @@ fn show_snapshot(ui: &mut egui::Ui, scan: &ScanSnapshot) {
     if scan.truncated {
         ui.colored_label(
             AMBER,
-            "Достигнут лимит файлов. Для всех разрешённых папок запустите фоновую проверку.",
+            "Достигнут лимит файлов. Запустите фоновую проверку этой области.",
         );
     }
 }
@@ -965,6 +1271,7 @@ mod tests {
             state: state.to_string(),
             error: None,
             commands: Vec::new(),
+            scan_roots: None,
         };
         let list = [row("running"), row("failed"), row("running")];
         assert_eq!(running_count(&list), 2);
