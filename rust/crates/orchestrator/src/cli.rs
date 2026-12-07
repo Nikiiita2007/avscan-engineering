@@ -10,7 +10,7 @@ use clap::{Args, Parser, Subcommand};
 pub struct Cli {
     #[arg(long, env = "AVSCAN_CONFIG", default_value = "orchestrator.json")]
     pub config: PathBuf,
-    /// Bearer token: required by `serve` clients when set, sent by client commands.
+    /// Bearer token required to start `serve` and access protected API routes.
     #[arg(long, global = true, env = "AVSCAN_TOKEN", hide_env_values = true)]
     pub token: Option<String>,
     #[command(subcommand)]

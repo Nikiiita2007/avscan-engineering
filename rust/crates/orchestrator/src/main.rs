@@ -50,20 +50,18 @@ async fn main() -> Result<()> {
     if !listen.ip().is_loopback() {
         bail!("HTTP API must bind a loopback address");
     }
-    if cli
+    let token = cli
         .token
-        .as_deref()
-        .is_some_and(|t| t.len() < MIN_TOKEN_LEN)
-    {
+        .context("serve requires AVSCAN_TOKEN or --token")?;
+    if token.len() < MIN_TOKEN_LEN {
         bail!("the API token must be at least {MIN_TOKEN_LEN} characters");
     }
     let listener = tokio::net::TcpListener::bind(listen).await?;
-    let auth = cli.token.is_some();
-    info!(address = %listener.local_addr()?, auth, "HTTP API listening");
+    info!(address = %listener.local_addr()?, "Authenticated HTTP API listening");
     let orchestrator = Orchestrator::start(specs, RunOptions::default());
     let hosted = HostedRunner::start(hosted, RunOptions::default());
     let shared = Arc::new(Mutex::new(orchestrator));
-    let routes = api::router_with_token(Arc::clone(&shared), cli.token.clone());
+    let routes = api::router_with_token(Arc::clone(&shared), Some(token));
     let app = ui::with_panel(routes);
     let (stop_tx, stop_rx) = oneshot::channel::<()>();
     let server = axum::serve(listener, app).with_graceful_shutdown(async {

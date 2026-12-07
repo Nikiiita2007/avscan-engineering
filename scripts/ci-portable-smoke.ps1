@@ -1,0 +1,137 @@
+param(
+    [Parameter(Mandatory)][string]$Archive,
+    [string]$SmokeDb = (Join-Path $PSScriptRoot '../tests/monitor/smoke.db')
+)
+
+$ErrorActionPreference = 'Stop'
+$root = Join-Path ([IO.Path]::GetTempPath()) "avscan smoke $([guid]::NewGuid().ToString('N'))"
+$package = Join-Path $root 'AVScan'
+$moduleIds = @('antivirus', 'log_hunter', 'proc_scanner', 'vuln_scanner')
+$processNames = @('orchestrator', 'log-hunter', 'vuln-scanner', 'avscan-module', 'proc-scanner')
+
+function Get-PackagedChildren {
+    Get-Process -Name $processNames -ErrorAction SilentlyContinue | Where-Object {
+        $_.Path -and $_.Path.StartsWith("$package\", [StringComparison]::OrdinalIgnoreCase)
+    }
+}
+
+function Wait-ForCheck([string]$Description, [scriptblock]$Check) {
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    do {
+        if (& $Check) { return }
+        Start-Sleep -Milliseconds 250
+    } while ($timer.Elapsed.TotalSeconds -lt 30)
+    throw "Timed out waiting for $Description"
+}
+
+function Invoke-ModuleCommand($BaseUrl, $Headers, $Module, $Name, $CommandArgs) {
+    $body = @{ name = $Name; args = $CommandArgs } | ConvertTo-Json -Depth 6
+    $result = Invoke-RestMethod -Method Post -Uri "$BaseUrl/modules/$Module/command" `
+        -Headers $Headers -ContentType 'application/json' -Body $body -TimeoutSec 35
+    if (-not $result.ok) { throw "$Module ${Name}: $($result.error)" }
+}
+
+function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow) {
+    $baseUrl = "http://127.0.0.1:$Port"
+    $data = Join-Path $root "data-$Port"
+    $scan = Join-Path $root "scan-$Port"
+    $exe = Join-Path $package $Executable
+    New-Item -ItemType Directory -Path $scan | Out-Null
+    $clean = Join-Path $scan 'clean.txt'
+    Set-Content -LiteralPath $clean -Value 'hello'
+
+    if ($NativeWindow) {
+        # Install the synthetic signature only in the unpacked test copy.
+        Copy-Item -LiteralPath $SmokeDb -Destination (Join-Path $package 'db/signatures.db') -Force
+        $marker = Join-Path $scan 'marker.txt'
+        Set-Content -LiteralPath $marker -Value 'AVSCAN-MONITOR-SMOKE-MARKER-1'
+    } else {
+        & $exe --check --no-clipboard --data-dir $data --root $scan --port $Port
+        if ($LASTEXITCODE -ne 0) { throw 'launcher --check failed' }
+    }
+
+    $stdout = Join-Path $root "$Port.out"
+    $stderr = Join-Path $root "$Port.err"
+    $arguments = @('--no-browser', '--no-clipboard', '--data-dir', "`"$data`"",
+        '--root', "`"$scan`"", '--port', "$Port")
+    $process = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru `
+        -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    try {
+        Wait-ForCheck "$Executable to start its orchestrator" {
+            if ($process.HasExited) { throw "$Executable exited with code $($process.ExitCode)" }
+            try {
+                (Invoke-RestMethod "$baseUrl/health" -TimeoutSec 2).status -eq 'ok'
+            } catch {
+                $false
+            }
+        }
+        $page = Invoke-WebRequest "$baseUrl/ui" -TimeoutSec 5
+        if ($page.StatusCode -ne 200 -or $page.Content -notmatch 'AVScan') { throw 'Invalid panel page' }
+        $unauthenticated = Invoke-WebRequest "$baseUrl/modules" -SkipHttpErrorCheck -TimeoutSec 5
+        if ($unauthenticated.StatusCode -ne 401) {
+            throw "Expected 401 without a token, got $($unauthenticated.StatusCode)"
+        }
+        $token = (Get-Content -Raw -LiteralPath (Join-Path $data 'token')).Trim()
+        $headers = @{ Authorization = "Bearer $token" }
+        Wait-ForCheck 'all four expected modules to be running' {
+            $modules = Invoke-RestMethod "$baseUrl/modules" -Headers $headers -TimeoutSec 5
+            $running = @($modules | Where-Object state -eq 'running' | ForEach-Object id | Sort-Object)
+            $modules.Count -eq $moduleIds.Count -and ($running -join ',') -ceq ($moduleIds -join ',')
+        }
+
+        Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.file' @{ paths = @($clean) }
+        Invoke-ModuleCommand $baseUrl $headers 'proc_scanner' 'system.audit' @{ signatures = $false }
+        if ($NativeWindow) {
+            Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.full' @{ paths = @($scan) }
+        }
+        Wait-ForCheck 'the expected scan and audit events' {
+            $events = Invoke-RestMethod "$baseUrl/events/recent?limit=500" -Headers $headers -TimeoutSec 5
+            $cleanResult = $events | Where-Object {
+                $_.topic -eq 'antivirus.scan' -and $_.data.status -eq 'clean' -and
+                [IO.Path]::GetFileName($_.data.path) -eq 'clean.txt'
+            }
+            $audit = $events | Where-Object topic -eq 'proc_scanner.report'
+            if (-not ($cleanResult -and $audit)) { return $false }
+            if (-not $NativeWindow) { return $true }
+            $finding = $events | Where-Object {
+                $_.topic -eq 'antivirus.threat' -and [IO.Path]::GetFileName($_.data.path) -eq 'marker.txt' -and
+                $_.data.severity -eq 'critical' -and $_.data.rule -eq 'AVScan.Smoke.Marker'
+            }
+            $done = $events | Where-Object {
+                $_.topic -eq 'antivirus.scan_done' -and $_.data.state -eq 'finished' -and $_.data.flagged -eq 1
+            }
+            return [bool]($finding -and $done)
+        }
+
+        if ($NativeWindow) {
+            $childNames = Get-PackagedChildren | ForEach-Object ProcessName | Sort-Object
+            if (($childNames -join ',') -cne (($processNames | Sort-Object) -join ',')) {
+                throw "Could not identify all AVScan child processes: $($childNames -join ', ')"
+            }
+            Wait-ForCheck 'the AVScan window to become available' {
+                $process.Refresh()
+                $process.MainWindowHandle -ne [IntPtr]::Zero
+            }
+            if (-not $process.CloseMainWindow()) { throw 'Could not close the AVScan window' }
+            if (-not $process.WaitForExit(20000) -or $process.ExitCode -ne 0) {
+                throw 'The AVScan window did not exit cleanly'
+            }
+            Wait-ForCheck 'AVScan child processes to exit after closing the window' {
+                @(Get-PackagedChildren).Count -eq 0
+            }
+        }
+        Write-Host "PASS $Executable"
+    } finally {
+        if (-not $process.HasExited) { Stop-Process -Id $process.Id -Force -ErrorAction SilentlyContinue }
+        Get-PackagedChildren | Stop-Process -Force -ErrorAction SilentlyContinue
+        Get-Content -LiteralPath $stdout, $stderr, (Join-Path $data 'orchestrator.log') -ErrorAction SilentlyContinue
+    }
+}
+
+try {
+    Expand-Archive -LiteralPath $Archive -DestinationPath $root
+    Test-PortableApp 'avscan-launcher.exe' 18787
+    Test-PortableApp 'avscan-app.exe' 18788 -NativeWindow
+} finally {
+    if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force }
+}

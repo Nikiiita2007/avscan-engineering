@@ -78,7 +78,7 @@ cargo run --manifest-path rust/Cargo.toml -p avscan-orchestrator -- history --li
 ## Безопасность
 
 - API слушает только loopback; адрес не можно назначить внешним.
-- Без токена (`AVSCAN_TOKEN`, не короче 16 символов) любая локальная программа может управлять модулями. С токеном нужен заголовок `Authorization: Bearer ...` на всех маршрутах, кроме `/health`. Токен передаётся открытым текстом, что допустимо только на loopback; предпочтительнее переменная окружения, а не флаг `--token` (он виден в списке процессов).
+- `serve` требует токен длиной не менее 16 символов. Задайте его через `AVSCAN_TOKEN`. Команды и данные API требуют заголовок `Authorization: Bearer ...`, а `/health` и статическая панель `/ui` доступны до входа. На Windows портативный комплект передаёт токен при запуске автоматически.
 - Запросы с чужой веб-страницы отклоняются с кодом 403: заголовок `Host` должен быть loopback-именем, а `Origin`, если он есть, — адресом самого сервера.
 - Модули читают файлы по командам и событиям только внутри `command_roots`; пути разрешаются с учётом симлинков.
 
@@ -95,4 +95,4 @@ cargo run --manifest-path rust/Cargo.toml -p avscan-orchestrator -- history --li
 - `docs/rust/ARCHITECTURE.md`: архитектура.
 - `docs/rust/ROADMAP.md` и `docs/rust/STAGE6.md`: план и состояние этапов.
 - `docs/PIPES.md`: модули через именованные каналы Windows, консольный хост `avhost`.
-- `docs/rust/STAGE9_UX_UI.md`, `docs/rust/VISUALIZATION.md`, `docs/rust/ui/prototype.html`: дизайн панели управления и прототип (панель не реализована).
+- `docs/rust/STAGE9_UX_UI.md`, `docs/rust/VISUALIZATION.md`, `docs/rust/ui/prototype.html`: дизайн и прототип. Реализованная веб-панель находится в `crates/orchestrator/ui/`.
