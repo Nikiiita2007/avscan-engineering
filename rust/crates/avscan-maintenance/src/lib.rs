@@ -7,6 +7,7 @@ use avscan_module_kit::{paths_from, recv, result_message, Out, Workers};
 use avscan_protocol::{FrameReader, Message};
 use serde_json::{json, Value};
 use state::State;
+use std::collections::BTreeSet;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -49,6 +50,9 @@ impl Module {
                 "backup.catalog",
                 "backup.verify",
                 "backup.restore_sample",
+                "backup.catalog_background",
+                "backup.verify_background",
+                "backup.status",
                 "backup.cancel",
             ],
         }
@@ -85,7 +89,12 @@ struct Context {
     state: State,
     roots: Vec<PathBuf>,
     channels: Vec<String>,
+    windows_acks: Mutex<BTreeSet<String>>,
+    windows_backlog: AtomicBool,
     last_integrity: Mutex<Option<String>>,
+    integrity_index: Mutex<files::IntegrityWatch>,
+    integrity_full: AtomicBool,
+    backup_status: Mutex<Value>,
     out: Out,
 }
 
@@ -104,7 +113,12 @@ impl Context {
             } else {
                 Vec::new()
             },
+            windows_acks: Mutex::new(BTreeSet::new()),
+            windows_backlog: AtomicBool::new(false),
             last_integrity: Mutex::new(None),
+            integrity_index: Mutex::default(),
+            integrity_full: AtomicBool::new(false),
+            backup_status: Mutex::new(json!({"state": "idle"})),
             out,
         })
     }
@@ -117,15 +131,10 @@ impl Context {
             );
             if name == "winlog.collect" {
                 ensure!(cfg!(windows), "Windows Event Log is available on Windows");
-                return windows_log::collect(
-                    self.module.id(),
-                    &self.state,
-                    &self.channels,
-                    &self.out,
-                    stop,
-                );
+                return self.collect_windows(stop);
             }
             self.state.write(WATCH, &Option::<PathBuf>::None, true)?;
+            self.reset_integrity()?;
             return Ok(json!({"state": "unwatched"}));
         }
         ensure!(
@@ -140,14 +149,68 @@ impl Context {
             "integrity.watch" => {
                 files::load(&self.state, &root)?;
                 self.state.write(WATCH, &Some(&root), true)?;
-                *self
-                    .last_integrity
-                    .lock()
-                    .map_err(|_| anyhow!("watch state poisoned"))? = None;
+                self.reset_integrity()?;
                 Ok(json!({"state": "watching", "root": root}))
             }
             _ => Err(anyhow!("unsupported command")),
         }
+    }
+
+    fn reset_integrity(&self) -> Result<()> {
+        *self
+            .integrity_index
+            .lock()
+            .map_err(|_| anyhow!("watch state poisoned"))? = files::IntegrityWatch::default();
+        *self
+            .last_integrity
+            .lock()
+            .map_err(|_| anyhow!("watch state poisoned"))? = None;
+        Ok(())
+    }
+
+    fn set_backup_status(&self, status: &Value) {
+        if let Ok(mut latest) = self.backup_status.lock() {
+            *latest = status.clone();
+        }
+    }
+
+    fn backup_job(&self, capture: bool, args: &Value, id: &str, stop: &AtomicBool) {
+        let run = || {
+            ensure!(
+                args.as_object().is_some_and(|fields| fields.len() == 1),
+                "this command takes one paths argument"
+            );
+            let root = files::requested_root(args, &self.roots, &self.state)?;
+            files::backup_background(&self.state, &root, capture, stop, |checked, reused| {
+                let progress = json!({"state": "running", "job_id": id, "checked": checked, "reused_files": reused});
+                self.set_backup_status(&progress);
+                let _ = self.report(&progress);
+            })
+        };
+        let mut report = match run() {
+            Ok(report) => report,
+            Err(error) => json!({
+                "state": if stop.load(Ordering::Relaxed) { "stopped" } else { "incomplete" },
+                "message": format!("{error:#}"),
+            }),
+        };
+        report["job_id"] = json!(id);
+        self.set_backup_status(&report);
+        let _ = self.report(&report);
+    }
+
+    fn collect_windows(&self, stop: &AtomicBool) -> Result<Value> {
+        let report = windows_log::collect(
+            self.module.id(),
+            &self.state,
+            &self.channels,
+            &self.out,
+            stop,
+            &self.windows_acks,
+        )?;
+        let catch_up = report["backlog"] == true && report["records"].as_u64().unwrap_or(0) > 0;
+        self.windows_backlog.store(catch_up, Ordering::Relaxed);
+        Ok(report)
     }
 
     fn tick(&self, stop: &AtomicBool) -> Result<()> {
@@ -157,7 +220,16 @@ impl Context {
                     return Ok(());
                 };
                 let root = files::root(&root, &self.roots, &self.state)?;
-                let report = files::compare(&self.state, &root, stop)?;
+                let report = self
+                    .integrity_index
+                    .lock()
+                    .map_err(|_| anyhow!("watch state poisoned"))?
+                    .check(
+                        &self.state,
+                        &root,
+                        stop,
+                        self.integrity_full.swap(false, Ordering::Relaxed),
+                    )?;
                 let fingerprint = report["change_fingerprint"].as_str().map(str::to_string);
                 let mut last = self
                     .last_integrity
@@ -170,16 +242,13 @@ impl Context {
                 *last = fingerprint;
                 return Ok(());
             }
-            Module::WindowsEvents => windows_log::collect(
-                self.module.id(),
-                &self.state,
-                &self.channels,
-                &self.out,
-                stop,
-            )?,
+            Module::WindowsEvents => self.collect_windows(stop)?,
             Module::Backup => return Ok(()),
         };
-        if report["records"].as_u64().unwrap_or(0) > 0 || report["state"] == "partial" {
+        if report["records"].as_u64().unwrap_or(0) > 0
+            || report["state"] == "partial"
+            || report["backlog"] == true
+        {
             self.report(&report)?;
         }
         Ok(())
@@ -306,8 +375,27 @@ pub fn run(module: Module) -> Result<()> {
                                 && message.payload["topic"] == RECONCILE
                                 && message.payload["source"] == "host" =>
                         {
+                            context.integrity_full.store(true, Ordering::Relaxed);
                             if let Some(due) = &mut next {
                                 *due = (*due).min(earliest.max(Instant::now()));
+                            }
+                        }
+                        "event"
+                            if module == Module::WindowsEvents
+                                && message.payload["topic"] == windows_log::ACK_TOPIC
+                                && message.payload["source"] == "log_hunter" =>
+                        {
+                            if let Some(id) = message.payload["data"]["batch_id"]
+                                .as_str()
+                                .filter(|id| windows_log::valid_batch_id(id))
+                            {
+                                let mut acks = context
+                                    .windows_acks
+                                    .lock()
+                                    .map_err(|_| anyhow!("event acknowledgements unavailable"))?;
+                                if acks.len() < windows_log::OUTBOX_LIMIT * 2 {
+                                    acks.insert(id.to_string());
+                                }
                             }
                         }
                         "command" => {
@@ -321,6 +409,18 @@ pub fn run(module: Module) -> Result<()> {
                             if !module.capabilities().contains(&name.as_str()) {
                                 context
                                     .respond(id.as_deref(), Err(anyhow!("unsupported command")))?;
+                            } else if name == "backup.status" {
+                                let result =
+                                    if args.as_object().is_some_and(|fields| fields.is_empty()) {
+                                        context
+                                            .backup_status
+                                            .lock()
+                                            .map(|status| status.clone())
+                                            .map_err(|_| anyhow!("backup status unavailable"))
+                                    } else {
+                                        Err(anyhow!("this command takes no arguments"))
+                                    };
+                                context.respond(id.as_deref(), result)?;
                             } else if name.ends_with(".cancel") {
                                 let active = workers.active() > 0;
                                 if active {
@@ -334,14 +434,33 @@ pub fn run(module: Module) -> Result<()> {
                                 cancel.store(false, Ordering::Relaxed);
                                 let cancel = cancel.clone();
                                 let context = context.clone();
-                                workers.spawn(move || {
-                                    let result =
-                                        context.run(&name, &args, &cancel).and_then(|report| {
-                                            context.report(&report)?;
-                                            Ok(report)
-                                        });
-                                    let _ = context.respond(id.as_deref(), result);
-                                });
+                                if matches!(
+                                    name.as_str(),
+                                    "backup.catalog_background" | "backup.verify_background"
+                                ) {
+                                    let job_id = state::nonce();
+                                    let accepted =
+                                        json!({"state": "running", "job_id": job_id, "checked": 0});
+                                    context.set_backup_status(&accepted);
+                                    context.respond(id.as_deref(), Ok(accepted))?;
+                                    workers.spawn(move || {
+                                        context.backup_job(
+                                            name == "backup.catalog_background",
+                                            &args,
+                                            &job_id,
+                                            &cancel,
+                                        )
+                                    });
+                                } else {
+                                    workers.spawn(move || {
+                                        let result =
+                                            context.run(&name, &args, &cancel).and_then(|report| {
+                                                context.report(&report)?;
+                                                Ok(report)
+                                            });
+                                        let _ = context.respond(id.as_deref(), result);
+                                    });
+                                }
                             } else {
                                 context.respond(
                                     id.as_deref(),
@@ -356,6 +475,13 @@ pub fn run(module: Module) -> Result<()> {
                 Err(RecvTimeoutError::Timeout) => {}
             }
             let now = Instant::now();
+            if module == Module::WindowsEvents
+                && context.windows_backlog.swap(false, Ordering::Relaxed)
+            {
+                if let Some(due) = &mut next {
+                    *due = (*due).min(now + Duration::from_secs(1));
+                }
+            }
             if let Some(period) = period {
                 if next.is_some_and(|due| now >= due) && workers.try_acquire() {
                     earliest = now + period;

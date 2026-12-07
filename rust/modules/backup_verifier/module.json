@@ -10,6 +10,9 @@
     "backup.catalog",
     "backup.verify",
     "backup.restore_sample",
+    "backup.catalog_background",
+    "backup.verify_background",
+    "backup.status",
     "backup.cancel"
   ],
   "permissions": [

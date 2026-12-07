@@ -291,29 +291,33 @@ impl WindowsSeen {
         {
             return Ok(());
         }
-        let Some((channel, count)) = self.accept(&msg.payload["data"]) else {
-            return Ok(());
-        };
-        let (rule, severity, label) = if channel == "Security" {
-            (
-                "windows.logon_failures",
-                "medium",
-                "Windows logon failures in one batch",
-            )
-        } else {
-            (
-                "windows.service_installations",
-                "low",
-                "Windows service installations",
-            )
-        };
-        out.event(
-            IOC_TOPIC,
-            json!({
-                "rule": rule, "severity": severity, "channel": channel, "count": count,
-                "message": format!("{label}: {count}"),
-            }),
-        )
+        let data = &msg.payload["data"];
+        if let Some((channel, count)) = self.accept(data) {
+            let (rule, severity, label) = if channel == "Security" {
+                (
+                    "windows.logon_failures",
+                    "medium",
+                    "Windows logon failures in one batch",
+                )
+            } else {
+                (
+                    "windows.service_installations",
+                    "low",
+                    "Windows service installations",
+                )
+            };
+            out.event(
+                IOC_TOPIC,
+                json!({
+                    "rule": rule, "severity": severity, "channel": channel, "count": count,
+                    "message": format!("{label}: {count}"),
+                }),
+            )?;
+        }
+        if let Some(id) = data["batch_id"].as_str() {
+            out.event("log_hunter.windows_ack", json!({"batch_id": id}))?;
+        }
+        Ok(())
     }
 }
 

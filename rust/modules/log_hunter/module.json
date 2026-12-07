@@ -8,7 +8,7 @@
   "capabilities": ["log.hunt", "report.mask_sensitive"],
   "permissions": ["fs.read"],
   "events": {
-    "publishes": ["log_hunter.ioc", "log_hunter.log"],
+    "publishes": ["log_hunter.ioc", "log_hunter.log", "log_hunter.windows_ack"],
     "subscribes": ["host.shutdown", "windows_event_adapter.batch"]
   },
   "restart": { "policy": "on_failure", "max_restarts": 2 },

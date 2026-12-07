@@ -19,7 +19,7 @@
       "windows_event_adapter.report",
       "windows_event_adapter.batch"
     ],
-    "subscribes": []
+    "subscribes": ["log_hunter.windows_ack"]
   },
   "restart": {
     "policy": "on_failure",

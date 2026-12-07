@@ -137,6 +137,33 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
         if (-not $record -or $record.scope -ne 'selected' -or $record.path_count -ne 2 -or -not $record.partial) {
             throw 'Scan history lost the scope or counters for a partial scan'
         }
+        $unique = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.file' @{ paths = @($scan, $clean, $clean) }
+        $uniqueCount = if ($NativeWindow) { 2 } else { 1 }
+        if ($unique.scanned -ne $uniqueCount -or $unique.path_count -ne 1) {
+            throw 'Overlapping scan targets were counted more than once'
+        }
+
+        $cancelFolder = Join-Path $scan 'cancel'
+        New-Item -ItemType Directory -Path $cancelFolder | Out-Null
+        foreach ($index in 1..16) {
+            $file = [IO.File]::Create((Join-Path $cancelFolder "file-$index.bin"))
+            try { $file.SetLength(32MB) } finally { $file.Dispose() }
+        }
+        $job = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.full' @{ scope = 'selected'
+            paths = @($cancelFolder) }
+        if ($job.state -ne 'running' -or -not $job.id) { throw 'Background scan did not return a job ID' }
+        $null = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.stop' @{ id = $job.id }
+        Wait-ForCheck 'stopped scan with partial results' {
+            $status = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.status' @{ id = $job.id }
+            if ($status.state -eq 'running') { return $false }
+            if ($status.state -ne 'stopped' -or $status.partial -ne $true -or $status.scanned -ge 16) {
+                throw 'Stopping a background scan produced a complete result'
+            }
+            $history = Invoke-RestMethod "$baseUrl/scans/history" -Headers $headers -TimeoutSec 5
+            return [bool]($history.scans | Where-Object { $_.id -eq $job.id -and $_.partial })
+        }
+        Remove-Item -LiteralPath $cancelFolder -Recurse -Force
+
         $integrity = Join-Path $scan 'integrity'
         $backup = Join-Path $scan 'backup'
         New-Item -ItemType Directory -Path $integrity, $backup | Out-Null
@@ -155,11 +182,21 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
         }
 
         $backupTargets = @{ paths = @($backup) }
-        $catalogue = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' 'backup.catalog' $backupTargets
-        $verified = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' 'backup.verify' $backupTargets
+        foreach ($command in 'backup.catalog_background', 'backup.verify_background') {
+            $job = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' $command $backupTargets
+            if ($job.state -ne 'running' -or -not $job.job_id) { throw 'Backup job did not return an ID' }
+            $expected = if ($command -eq 'backup.catalog_background') { 'captured' } else { 'verified' }
+            Wait-ForCheck "$command to finish" {
+                $status = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' 'backup.status' @{}
+                if ($status.job_id -ne $job.job_id -or $status.state -eq 'running') { return $false }
+                if ($status.state -ne $expected) {
+                    throw "Background backup job failed: $($status | ConvertTo-Json -Compress)"
+                }
+                return $true
+            }
+        }
         $sample = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' 'backup.restore_sample' $backupTargets
-        if ($catalogue.state -ne 'captured' -or $verified.state -ne 'verified' -or
-            $sample.state -ne 'restored' -or $sample.files.Count -ne 1 -or
+        if ($sample.state -ne 'restored' -or $sample.files.Count -ne 1 -or
             (Get-Content -Raw -LiteralPath (Join-Path $sample.destination 'sample-1.bin')).Trim() -ne 'recover me') {
             throw 'Backup verification or sample restore failed'
         }
@@ -188,6 +225,35 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
                 $_.data.records.Count -gt 0
             })
             return $batches.Count -gt 0
+        }
+
+        if ($NativeWindow) {
+            $provider = 'AVScanCiSmoke'
+            if (-not [System.Diagnostics.EventLog]::SourceExists($provider)) {
+                [System.Diagnostics.EventLog]::CreateEventSource($provider, 'Application')
+            }
+            foreach ($eventId in 201..344) {
+                [System.Diagnostics.EventLog]::WriteEntry(
+                    $provider, 'AVScan portable smoke event', [System.Diagnostics.EventLogEntryType]::Information, $eventId)
+            }
+            Wait-ForCheck 'Windows adapter to deliver 144 log records in multiple batches' {
+                try {
+                    $null = Invoke-ModuleCommand $baseUrl $headers 'windows_event_adapter' 'winlog.collect' @{}
+                } catch {
+                    if ($_.Exception.Message -like '*operation in progress*') { return $false }
+                    throw
+                }
+                $events = Invoke-RestMethod "$baseUrl/events/recent?limit=500" -Headers $headers -TimeoutSec 5
+                $batches = @($events | Where-Object {
+                    $_.topic -eq 'windows_event_adapter.batch' -and $_.data.channel -eq 'Application'
+                })
+                $found = @($batches | ForEach-Object { $_.data.records } | Where-Object provider -eq $provider |
+                    ForEach-Object event_id | Sort-Object -Unique)
+                $acks = @($events | Where-Object topic -eq 'log_hunter.windows_ack' | ForEach-Object { $_.data.batch_id })
+                $matched = @($batches | Where-Object { $_.data.batch_id -in $acks -and
+                    @($_.data.records | Where-Object provider -eq $provider).Count -gt 0 })
+                return $found.Count -eq 144 -and $matched.Count -ge 3
+            }
         }
 
         if ($NativeWindow) {

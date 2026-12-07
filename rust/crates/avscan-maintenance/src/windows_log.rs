@@ -1,13 +1,62 @@
-use crate::{files::Budget, state::State};
+use crate::{
+    files::Budget,
+    state::{nonce, State},
+};
 use anyhow::{anyhow, ensure, Result};
 use avscan_module_kit::Out;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::sync::atomic::AtomicBool;
+use std::sync::Mutex;
 
 pub const CHANNELS: [&str; 3] = ["Application", "System", "Security"];
 pub const BATCH_TOPIC: &str = "windows_event_adapter.batch";
+pub const ACK_TOPIC: &str = "log_hunter.windows_ack";
+pub const OUTBOX_LIMIT: usize = 32;
+const MAX_PAGES_PER_CHANNEL: usize = 4;
+const OUTBOX_PREFIX: &str = "outbox-";
+
+pub fn valid_batch_id(id: &str) -> bool {
+    id.len() <= 80 && !id.is_empty() && id.bytes().all(|c| c.is_ascii_digit() || c == b'-')
+}
+
+fn outbox_file(id: &str) -> String {
+    format!("{OUTBOX_PREFIX}{id}.json")
+}
+
+fn outbox(state: &State, acks: &Mutex<BTreeSet<String>>) -> Result<Vec<String>> {
+    let acks = std::mem::take(
+        &mut *acks
+            .lock()
+            .map_err(|_| anyhow!("event acknowledgements unavailable"))?,
+    );
+    let mut names = Vec::new();
+    for entry in fs::read_dir(&state.directory)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(id) = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(OUTBOX_PREFIX))
+            .and_then(|name| name.strip_suffix(".json"))
+            .filter(|id| valid_batch_id(id))
+        else {
+            continue;
+        };
+        if acks.contains(id) {
+            fs::remove_file(entry.path())?;
+        } else {
+            names.push(id.to_string());
+            ensure!(
+                names.len() <= OUTBOX_LIMIT,
+                "too many queued Windows event pages"
+            );
+        }
+    }
+    names.sort_unstable();
+    Ok(names)
+}
 
 #[cfg(any(windows, test))]
 const MAX_BATCH: usize = 64;
@@ -83,51 +132,108 @@ pub fn collect(
     channels: &[String],
     out: &Out,
     stop: &AtomicBool,
+    acks: &Mutex<BTreeSet<String>>,
+) -> Result<Value> {
+    collect_with(state, channels, stop, acks, read_channel, |payload| {
+        out.event(module, BATCH_TOPIC, payload)?;
+        Ok(())
+    })
+}
+
+fn collect_with(
+    state: &State,
+    channels: &[String],
+    stop: &AtomicBool,
+    acks: &Mutex<BTreeSet<String>>,
+    mut read: impl FnMut(&str, Option<Cursor>, &Budget<'_>) -> Result<Batch>,
+    mut publish: impl FnMut(Value) -> Result<()>,
 ) -> Result<Value> {
     let budget = Budget::new(stop);
     let mut cursors: BTreeMap<String, Cursor> = state.read("checkpoints.json")?.unwrap_or_default();
+    let pending = outbox(state, acks)?;
+    let mut pending_count = pending.len();
+
+    // Replay before fetching fresh records. Cursor writes precede publishing, so a failed
+    // write or process exit cannot make an unacknowledged page disappear.
+    for id in pending {
+        budget.check()?;
+        if let Some(page) = state.read::<Value>(&outbox_file(&id))? {
+            publish(page)?;
+        }
+    }
+
     let mut summaries = Vec::new();
     let mut emitted = 0;
     let mut partial = false;
+    let mut backlog = false;
     for channel in channels {
-        budget.check()?;
-        let batch = match read_channel(channel, cursors.get(channel).copied(), &budget) {
-            Ok(batch) => batch,
-            Err(error) => {
-                summaries.push(json!({"channel":channel, "error":error.to_string()}));
-                partial = true;
-                continue;
+        let mut channel_records = 0;
+        let mut more = false;
+        let mut gap = None;
+        let mut initial = false;
+        let mut error = None;
+        for _ in 0..MAX_PAGES_PER_CHANNEL {
+            if pending_count == OUTBOX_LIMIT {
+                more = true;
+                break;
             }
-        };
-        let count = batch.records.len();
-        if count > 0 || batch.gap.is_some() {
-            out.event(
-                module,
-                BATCH_TOPIC,
-                json!({
-                    "channel": channel, "records": batch.records, "gap": batch.gap,
-                    "more": batch.more, "initial_tail": batch.initial,
-                }),
-            )?;
-        }
-        // The batch is handed off before the saved position advances. Consumers
-        // may see the same record again if the process exits between these steps.
-        if let Some(cursor) = batch.next {
-            if cursors.get(channel) != Some(&cursor) {
-                cursors.insert(channel.clone(), cursor);
-                state.write("checkpoints.json", &cursors, true)?;
+            if let Err(failure) = budget.check() {
+                error = Some(failure.to_string());
+                break;
+            }
+            let batch = match read(channel, cursors.get(channel).copied(), &budget) {
+                Ok(batch) => batch,
+                Err(failure) => {
+                    error = Some(failure.to_string());
+                    break;
+                }
+            };
+            let count = batch.records.len();
+            more = batch.more;
+            gap = gap.or(batch.gap);
+            initial |= batch.initial;
+            let stored = if count > 0 || batch.gap.is_some() {
+                let id = nonce();
+                let page = json!({
+                    "batch_id": id, "channel": channel, "records": batch.records,
+                    "gap": batch.gap, "more": more, "initial_tail": batch.initial,
+                });
+                state.write(&outbox_file(&id), &page, false)?;
+                pending_count += 1;
+                Some(page)
+            } else {
+                None
+            };
+            if let Some(cursor) = batch.next {
+                if cursors.get(channel) != Some(&cursor) {
+                    cursors.insert(channel.clone(), cursor);
+                    state.write("checkpoints.json", &cursors, true)?;
+                }
+            }
+            if let Some(page) = stored {
+                publish(page)?;
+            }
+            channel_records += count;
+            if !more {
+                break;
             }
         }
-        emitted += count;
-        partial |= batch.gap.is_some();
-        summaries.push(json!({
-            "channel": channel, "records": count, "more": batch.more,
-            "gap": batch.gap, "initial_tail": batch.initial,
-        }));
+        emitted += channel_records;
+        partial |= gap.is_some() || error.is_some();
+        backlog |= more;
+        let mut summary = json!({
+            "channel": channel, "records": channel_records, "more": more,
+            "gap": gap, "initial_tail": initial,
+        });
+        if let Some(error) = error {
+            summary["error"] = json!(error);
+        }
+        summaries.push(summary);
     }
     Ok(json!({
         "state": if partial { "partial" } else { "collected" },
-        "records": emitted, "channels": summaries,
+        "records": emitted, "channels": summaries, "backlog": backlog,
+        "pending_batches": pending_count, "queue_full": pending_count == OUTBOX_LIMIT,
     }))
 }
 
@@ -359,18 +465,31 @@ fn read_channel(channel: &str, previous: Option<Cursor>, budget: &Budget<'_>) ->
         let mut records = Vec::new();
         while records.len() < limit {
             budget.check()?;
-            let mut handle = 0;
+            let mut handles = [0; 16];
+            let requested = (limit - records.len()).min(handles.len()) as u32;
             let mut count = 0;
-            if unsafe { EvtNext(query.0, 1, &mut handle, 500, 0, &mut count) } == 0 {
+            // Each returned handle belongs to this query and is closed by Handle.
+            if unsafe { EvtNext(query.0, requested, handles.as_mut_ptr(), 500, 0, &mut count) } == 0
+            {
                 let error = io::Error::last_os_error();
                 if error.raw_os_error() == Some(ERROR_NO_MORE_ITEMS as i32) {
                     break;
                 }
                 return Err(error.into());
             }
-            let event = checked_handle(handle)?;
-            ensure!(count == 1, "unexpected event count");
-            records.push(render(&event, &context)?);
+            let events = handles
+                .into_iter()
+                .filter(|&handle| handle != 0)
+                .map(Handle)
+                .collect::<Vec<_>>();
+            ensure!(
+                count > 0 && count <= requested && events.len() == count as usize,
+                "unexpected event count"
+            );
+            for event in events {
+                budget.check()?;
+                records.push(render(&event, &context)?);
+            }
         }
         Ok(records)
     })
@@ -420,6 +539,58 @@ mod tests {
                 clock: id + generation,
             })
             .collect()
+    }
+
+    #[test]
+    fn drains_multiple_pages_and_replays_until_acknowledged() {
+        let path = std::env::temp_dir().join(format!("avscan-windows-{}", nonce()));
+        let state = State::open(&path).unwrap();
+        let channels = vec!["Application".to_string()];
+        let initial = BTreeMap::from([("Application", records(100..=100, 0)[0].cursor())]);
+        state.write("checkpoints.json", &initial, false).unwrap();
+        let live = records(1..=230, 0);
+        let stop = AtomicBool::new(false);
+        let acks = Mutex::new(BTreeSet::new());
+        let mut sent = Vec::new();
+        let summary = collect_with(
+            &state,
+            &channels,
+            &stop,
+            &acks,
+            |_, cursor, _| Ok(collect_fixture(&live, cursor)),
+            |page| {
+                sent.push(page);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(summary["records"], 130);
+        assert_eq!(summary["pending_batches"], 3);
+        assert_eq!(sent.len(), 3);
+        assert!(!summary["backlog"].as_bool().unwrap());
+        let cursor: BTreeMap<String, Cursor> = state.read("checkpoints.json").unwrap().unwrap();
+        assert_eq!(cursor["Application"].id, 230);
+        acks.lock()
+            .unwrap()
+            .insert(sent[0]["batch_id"].as_str().unwrap().to_string());
+        let mut replayed = Vec::new();
+        let summary = collect_with(
+            &state,
+            &channels,
+            &stop,
+            &acks,
+            |_, cursor, _| Ok(collect_fixture(&live, cursor)),
+            |page| {
+                replayed.push(page);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(summary["records"], 0);
+        assert_eq!(summary["pending_batches"], 2);
+        assert_eq!(replayed, sent[1..]);
+        drop(state);
+        fs::remove_dir_all(path).unwrap();
     }
 
     #[test]

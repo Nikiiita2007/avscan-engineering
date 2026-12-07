@@ -38,7 +38,7 @@ avscan-launcher.exe и панель в браузере, как описано �
 ------
   log_hunter     поиск признаков взлома в логах (команда log.hunt)
   vuln_scanner   поиск уязвимостей в файлах (vuln.scan_files)
-  antivirus      сигнатурный сканер файлов и папок (scan.file, scan.full, scan.stop)
+  antivirus      сигнатурный сканер файлов и папок (scan.full, scan.status, scan.stop)
   proc_scanner   аудит запущенных процессов и автозагрузки
                  (proc.scan, autorun.scan, system.audit); только читает,
                  ничего не удаляет и не останавливает
@@ -46,7 +46,7 @@ avscan-launcher.exe и панель в браузере, как описано �
                         integrity.watch, integrity.unwatch)
   windows_event_adapter журналы Application и System (winlog.collect)
   backup_verifier       каталог SHA-256, сверка и пробное восстановление
-                        (backup.catalog, backup.verify, backup.restore_sample)
+                        (backup.catalog_background, backup.verify_background, backup.restore_sample)
 В окне раскройте «Команды модулей» или откройте блок «Проверка» в браузере.
 Для контроля целостности и копий укажите один абсолютный путь к папке.
 Для чтения журналов Windows и аудита процессов путь не требуется.

@@ -5,7 +5,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -36,7 +36,7 @@ pub struct Catalogue {
 
 pub struct Budget<'a> {
     stop: &'a AtomicBool,
-    deadline: Instant,
+    deadline: Option<Instant>,
     remaining_bytes: u64,
     visited: usize,
     names: usize,
@@ -46,16 +46,28 @@ impl<'a> Budget<'a> {
     pub fn new(stop: &'a AtomicBool) -> Self {
         Self {
             stop,
-            deadline: Instant::now() + Duration::from_secs(22),
+            deadline: Some(Instant::now() + Duration::from_secs(22)),
             remaining_bytes: MAX_BYTES,
             visited: 0,
             names: 0,
         }
     }
 
+    fn background(stop: &'a AtomicBool) -> Self {
+        Self {
+            deadline: None,
+            remaining_bytes: u64::MAX,
+            ..Self::new(stop)
+        }
+    }
+
     pub fn check(&self) -> Result<()> {
         ensure!(!self.stop.load(Ordering::Relaxed), "operation canceled");
-        ensure!(Instant::now() < self.deadline, "operation deadline reached");
+        ensure!(
+            self.deadline
+                .is_none_or(|deadline| Instant::now() < deadline),
+            "operation deadline reached"
+        );
         Ok(())
     }
 
@@ -155,31 +167,48 @@ fn resolve_relative(root: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn hash_file(
-    path: &Path,
-    root: &Path,
-    budget: &mut Budget<'_>,
-    mut copy: Option<&mut File>,
-) -> Result<Fingerprint> {
-    let meta = fs::symlink_metadata(path)?;
-    ensure!(
-        meta.is_file() && !is_link(&meta),
-        "selected input is not a regular file"
-    );
+fn open_input(path: &Path, root: &Path) -> Result<(File, fs::Metadata)> {
     let mut options = OpenOptions::new();
     options.read(true);
+    #[cfg(not(windows))]
+    {
+        let metadata = fs::symlink_metadata(path)?;
+        ensure!(
+            metadata.is_file() && !is_link(&metadata),
+            "selected input is not a regular file"
+        );
+    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
-    let mut file = options
+    let file = options
         .open(path)
         .with_context(|| format!("opening {}", path.display()))?;
     let before = file.metadata()?;
     ensure!(before.is_file() && !is_link(&before), "file type changed");
     verify_opened_path(&file, path, root)?;
+    Ok((file, before))
+}
+
+fn hash_file(
+    path: &Path,
+    root: &Path,
+    budget: &mut Budget<'_>,
+    copy: Option<&mut File>,
+) -> Result<Fingerprint> {
+    let (file, before) = open_input(path, root)?;
+    read_fingerprint(file, &before, budget, copy)
+}
+
+fn read_fingerprint(
+    mut file: File,
+    before: &fs::Metadata,
+    budget: &mut Budget<'_>,
+    mut copy: Option<&mut File>,
+) -> Result<Fingerprint> {
     if copy.is_some() && before.len() > MAX_RESTORE_FILE {
         bail!("sample file exceeds the restore size limit");
     }
@@ -251,7 +280,18 @@ fn verify_opened_path(file: &File, _: &Path, root: &Path) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn verify_opened_path(file: &File, _: &Path, root: &Path) -> Result<()> {
+    use std::os::fd::AsRawFd;
+    let opened = fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))?;
+    ensure!(
+        opened.starts_with(root),
+        "opened file is outside the selected root"
+    );
+    Ok(())
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn verify_opened_path(_: &File, path: &Path, root: &Path) -> Result<()> {
     ensure!(
         fs::canonicalize(path)?.starts_with(root),
@@ -261,7 +301,16 @@ fn verify_opened_path(_: &File, path: &Path, root: &Path) -> Result<()> {
 }
 
 pub fn snapshot(root: &Path, stop: &AtomicBool) -> Result<Catalogue> {
-    let mut budget = Budget::new(stop);
+    visit_files(root, &mut Budget::new(stop), |_, path, _, budget| {
+        hash_file(path, root, budget, None)
+    })
+}
+
+fn visit_files(
+    root: &Path,
+    budget: &mut Budget<'_>,
+    mut visit: impl FnMut(&str, &Path, &fs::Metadata, &mut Budget<'_>) -> Result<Fingerprint>,
+) -> Result<Catalogue> {
     let mut files = BTreeMap::new();
     let mut skipped_links = 0;
     let mut directories = vec![fs::read_dir(root)?];
@@ -279,18 +328,18 @@ pub fn snapshot(root: &Path, stop: &AtomicBool) -> Result<Catalogue> {
             skipped_links += 1;
             continue;
         }
-        ensure!(
-            fs::canonicalize(&path)?.starts_with(root),
-            "entry moved outside the selected root"
-        );
         if metadata.is_dir() {
+            ensure!(
+                fs::canonicalize(&path)?.starts_with(root),
+                "directory moved outside the selected root"
+            );
             ensure!(
                 directories.len() < MAX_DEPTH,
                 "directory depth limit reached"
             );
             directories.push(fs::read_dir(path)?);
         } else {
-            let fingerprint = hash_file(&path, root, &mut budget, None)?;
+            let fingerprint = visit(&name, &path, &metadata, budget)?;
             files.insert(name, fingerprint);
         }
     }
@@ -330,13 +379,21 @@ pub fn capture(state: &State, root: &Path, stop: &AtomicBool) -> Result<Value> {
         "an immutable reference already exists for this directory"
     );
     check_artifact_limit(state, "catalogue-", MAX_REFERENCES)?;
-    let catalogue = snapshot(root, stop)?;
+    save_capture(state, &name, snapshot(root, stop)?, stop)
+}
+
+fn save_capture(
+    state: &State,
+    name: &str,
+    catalogue: Catalogue,
+    stop: &AtomicBool,
+) -> Result<Value> {
     ensure!(
         !catalogue.files.is_empty(),
         "the directory has no regular files"
     );
     ensure!(!stop.load(Ordering::Relaxed), "operation canceled");
-    state.write(&name, &catalogue, false)?;
+    state.write(name, &catalogue, false)?;
     Ok(json!({
         "state": "captured", "root": catalogue.root, "files": catalogue.files.len(),
         "skipped_links": catalogue.skipped_links,
@@ -378,8 +435,13 @@ impl ChangeSummary {
 }
 
 pub fn compare(state: &State, root: &Path, stop: &AtomicBool) -> Result<Value> {
-    let baseline = load(state, root)?;
-    let current = snapshot(root, stop)?;
+    Ok(compare_catalogues(
+        load(state, root)?,
+        snapshot(root, stop)?,
+    ))
+}
+
+fn compare_catalogues(baseline: Catalogue, current: Catalogue) -> Value {
     let mut changes = ChangeSummary::default();
     for (name, file) in &current.files {
         match baseline.files.get(name) {
@@ -401,27 +463,282 @@ pub fn compare(state: &State, root: &Path, stop: &AtomicBool) -> Result<Value> {
         }
     }
     let differences = changes.added + changes.changed + changes.missing;
-    Ok(json!({
+    json!({
         "state": if differences == 0 { "verified" } else { "differences" },
         "root": current.root, "files": current.files.len(), "skipped_links": current.skipped_links,
         "added": changes.added, "changed": changes.changed, "missing": changes.missing,
         "differences": differences, "changes": changes.samples,
         "change_fingerprint": format!("{:x}", changes.fingerprint.finalize()),
-    }))
+    })
+}
+
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
+struct FileStamp {
+    size: u64,
+    modified: std::time::SystemTime,
+    #[cfg(target_os = "linux")]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    created: u64,
+    #[cfg(windows)]
+    change_info: Option<(i64, u64, [u8; 16])>,
+}
+
+impl FileStamp {
+    fn from_metadata(metadata: &fs::Metadata) -> io::Result<Self> {
+        #[cfg(target_os = "linux")]
+        use std::os::linux::fs::MetadataExt;
+        #[cfg(target_os = "linux")]
+        use std::os::unix::fs::MetadataExt as UnixMetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        Ok(Self {
+            size: metadata.len(),
+            modified: metadata.modified()?,
+            #[cfg(target_os = "linux")]
+            identity: (
+                metadata.st_dev(),
+                metadata.st_ino(),
+                metadata.ctime(),
+                metadata.ctime_nsec(),
+            ),
+            #[cfg(windows)]
+            created: metadata.creation_time(),
+            #[cfg(windows)]
+            change_info: None,
+        })
+    }
+    fn for_open_file(_file: &File, metadata: &fs::Metadata) -> io::Result<Option<Self>> {
+        let stamp = Self::from_metadata(metadata)?;
+        #[cfg(windows)]
+        {
+            use std::{mem::size_of, os::windows::io::AsRawHandle};
+            use windows_sys::Win32::Storage::FileSystem::{
+                FileBasicInfo, FileIdInfo, GetFileInformationByHandleEx, FILE_BASIC_INFO,
+                FILE_ID_INFO,
+            };
+
+            let handle = _file.as_raw_handle();
+            let mut basic = FILE_BASIC_INFO::default();
+            let mut identity = FILE_ID_INFO::default();
+            // The structure and size passed to each call match its information class.
+            let has_basic = unsafe {
+                GetFileInformationByHandleEx(
+                    handle,
+                    FileBasicInfo,
+                    (&mut basic as *mut FILE_BASIC_INFO).cast(),
+                    size_of::<FILE_BASIC_INFO>() as u32,
+                )
+            } != 0;
+            let has_identity = unsafe {
+                GetFileInformationByHandleEx(
+                    handle,
+                    FileIdInfo,
+                    (&mut identity as *mut FILE_ID_INFO).cast(),
+                    size_of::<FILE_ID_INFO>() as u32,
+                )
+            } != 0;
+            if !has_basic || !has_identity || basic.ChangeTime == 0 {
+                return Ok(None);
+            }
+            let mut stamp = stamp;
+            stamp.change_info = Some((
+                basic.ChangeTime,
+                identity.VolumeSerialNumber,
+                identity.FileId.Identifier,
+            ));
+            Ok(Some(stamp))
+        }
+        #[cfg(not(windows))]
+        Ok(Some(stamp))
+    }
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+struct ObservedFile {
+    stamp: FileStamp,
+    fingerprint: Fingerprint,
+}
+
+type Observations = BTreeMap<String, ObservedFile>;
+
+#[derive(Default)]
+pub struct IntegrityWatch {
+    runs: u8,
+    observations: Observations,
+}
+
+impl IntegrityWatch {
+    pub fn check(
+        &mut self,
+        state: &State,
+        root: &Path,
+        stop: &AtomicBool,
+        force_full: bool,
+    ) -> Result<Value> {
+        let baseline = load(state, root)?;
+        let full = force_full || self.runs == 0;
+        let mut next = BTreeMap::new();
+        let mut hashed = 0;
+        let current = visit_files(
+            root,
+            &mut Budget::new(stop),
+            |name, path, metadata, budget| {
+                let stamp = FileStamp::from_metadata(metadata)?;
+                let previous = if full {
+                    None
+                } else {
+                    self.observations
+                        .remove(name)
+                        .filter(|entry| entry.stamp == stamp)
+                };
+                let fingerprint = if let Some(previous) = previous {
+                    previous.fingerprint
+                } else {
+                    // Invalidate a stale observation even if this pass fails later.
+                    self.observations.remove(name);
+                    hashed += 1;
+                    hash_file(path, root, budget, None)?
+                };
+                next.insert(
+                    name.to_string(),
+                    ObservedFile {
+                        stamp,
+                        fingerprint: fingerprint.clone(),
+                    },
+                );
+                Ok(fingerprint)
+            },
+        )?;
+        self.observations = next;
+        self.runs = (self.runs + 1) % 10;
+        let mut report = compare_catalogues(baseline, current);
+        report["full_hash_pass"] = json!(full);
+        report["hashed_files"] = json!(hashed);
+        Ok(report)
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct BackupCheckpoint {
+    root: PathBuf,
+    files: Observations,
+}
+
+pub fn backup_background(
+    state: &State,
+    root: &Path,
+    capture: bool,
+    stop: &AtomicBool,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<Value> {
+    let target = catalogue_name(root);
+    let baseline = if capture {
+        ensure!(
+            !state.directory.join(&target).exists(),
+            "an immutable reference already exists for this directory"
+        );
+        check_artifact_limit(state, "catalogue-", MAX_REFERENCES)?;
+        None
+    } else {
+        Some(load(state, root)?)
+    };
+    let work_file = if capture {
+        "catalog-progress.json"
+    } else {
+        "verify-progress.json"
+    };
+    let mut saved: BackupCheckpoint = state
+        .read(work_file)?
+        .filter(|work: &BackupCheckpoint| work.root == root && work.files.len() <= MAX_ENTRIES)
+        .unwrap_or_else(|| BackupCheckpoint {
+            root: root.into(),
+            files: BTreeMap::new(),
+        });
+    let mut last_flush = Instant::now();
+    let mut checked = 0;
+    let mut reused = 0;
+    let scan = visit_files(
+        root,
+        &mut Budget::background(stop),
+        |name, path, _, budget| {
+            let (file, metadata) = open_input(path, root)?;
+            let stamp = FileStamp::for_open_file(&file, &metadata)?;
+            let fingerprint = match saved
+                .files
+                .get(name)
+                .filter(|entry| Some(&entry.stamp) == stamp.as_ref())
+            {
+                Some(entry) => {
+                    reused += 1;
+                    entry.fingerprint.clone()
+                }
+                None => {
+                    let fingerprint = read_fingerprint(file, &metadata, budget, None)?;
+                    if let Some(stamp) = stamp.filter(|_| {
+                        saved.files.len() < MAX_ENTRIES || saved.files.contains_key(name)
+                    }) {
+                        saved.files.insert(
+                            name.to_string(),
+                            ObservedFile {
+                                stamp,
+                                fingerprint: fingerprint.clone(),
+                            },
+                        );
+                    }
+                    fingerprint
+                }
+            };
+            checked += 1;
+            if checked == 1 || last_flush.elapsed() >= Duration::from_secs(3) {
+                state.write(work_file, &saved, true)?;
+                progress(checked, reused);
+                last_flush = Instant::now();
+            }
+            Ok(fingerprint)
+        },
+    );
+    let result = scan.and_then(|catalogue| {
+        if let Some(baseline) = baseline {
+            Ok(compare_catalogues(baseline, catalogue))
+        } else {
+            save_capture(state, &target, catalogue, stop)
+        }
+    });
+    match result {
+        Ok(mut report) => {
+            match fs::remove_file(state.directory.join(work_file)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+            report["reused_files"] = json!(reused);
+            Ok(report)
+        }
+        Err(error) => {
+            state
+                .write(work_file, &saved, true)
+                .context("saving backup progress")?;
+            Err(error)
+        }
+    }
 }
 
 pub fn restore_sample(state: &State, root: &Path, stop: &AtomicBool) -> Result<Value> {
     let catalogue = load(state, root)?;
-    let sources: Vec<_> = catalogue
+    let candidates: Vec<_> = catalogue
         .files
         .iter()
         .filter(|(_, file)| file.bytes <= MAX_RESTORE_FILE)
-        .take(RESTORE_COUNT)
         .collect();
     ensure!(
-        !sources.is_empty(),
+        !candidates.is_empty(),
         "no catalogue files fit the sample size limit"
     );
+    let rotation = format!("sample-{}", catalogue_name(root));
+    let offset = state.read::<usize>(&rotation)?.unwrap_or(0) % candidates.len();
+    let count = candidates.len().min(RESTORE_COUNT);
+    let sources = candidates.iter().cycle().skip(offset).take(count).copied();
     check_artifact_limit(state, "restored-", MAX_RESTORES)?;
     let name = nonce();
     let staging = state.directory.join(format!(".restore-{name}"));
@@ -458,7 +775,15 @@ pub fn restore_sample(state: &State, root: &Path, stop: &AtomicBool) -> Result<V
         }
         budget.check()?;
         fs::rename(&staging, &folder)?;
-        Ok(json!({"state": "restored", "destination": folder, "files": files}))
+        // The published sample is useful even if saving the next position fails.
+        let rotation_saved = state
+            .write(&rotation, &((offset + count) % candidates.len()), true)
+            .is_ok();
+        Ok(
+            json!({"state": "restored", "destination": folder, "files": files,
+            "sampled_files": count, "eligible_files": candidates.len(),
+            "catalogue_files": catalogue.files.len(), "rotation_saved": rotation_saved}),
+        )
     })();
     if result.is_err() {
         let _ = fs::remove_dir_all(&staging);
@@ -500,6 +825,100 @@ mod tests {
         fn write(&self, name: &str, value: &str) {
             fs::write(self.input.join(name), value).unwrap();
         }
+    }
+
+    #[test]
+    fn backup_job_resumes_and_rechecks_files_whose_stamps_changed() {
+        let fixture = Fixture::new();
+        let stop = AtomicBool::new(false);
+        fixture.write("a.txt", "first");
+        fixture.write("b.txt", "second");
+        let interrupted =
+            backup_background(&fixture.state, &fixture.input, true, &stop, |checked, _| {
+                assert_eq!(checked, 1);
+                stop.store(true, Ordering::Relaxed);
+            });
+        assert!(interrupted.is_err());
+        assert!(load(&fixture.state, &fixture.input).is_err());
+        stop.store(false, Ordering::Relaxed);
+        let done =
+            backup_background(&fixture.state, &fixture.input, true, &stop, |_, _| {}).unwrap();
+        assert_eq!(done["reused_files"], 1);
+        assert_eq!(done["files"], 2);
+
+        let interrupted =
+            backup_background(&fixture.state, &fixture.input, false, &stop, |_, _| {
+                stop.store(true, Ordering::Relaxed);
+            });
+        assert!(interrupted.is_err());
+        let checkpoint: BackupCheckpoint =
+            fixture.state.read("verify-progress.json").unwrap().unwrap();
+        let processed = checkpoint.files.keys().next().unwrap();
+        fixture.write(processed, "a different length");
+        stop.store(false, Ordering::Relaxed);
+        let done =
+            backup_background(&fixture.state, &fixture.input, false, &stop, |_, _| {}).unwrap();
+        assert_eq!(done["reused_files"], 0);
+        assert_eq!(done["changed"], 1);
+        assert!(fixture
+            .state
+            .read::<BackupCheckpoint>("verify-progress.json")
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn incremental_watch_rehashes_changed_files_and_runs_full_checks() {
+        let fixture = Fixture::new();
+        let stop = AtomicBool::new(false);
+        fixture.write("a.txt", "first");
+        fixture.write("b.txt", "second");
+        capture(&fixture.state, &fixture.input, &stop).unwrap();
+        let mut index = IntegrityWatch::default();
+
+        let full = index
+            .check(&fixture.state, &fixture.input, &stop, false)
+            .unwrap();
+        assert_eq!(full["hashed_files"], 2);
+        let unchanged = index
+            .check(&fixture.state, &fixture.input, &stop, false)
+            .unwrap();
+        assert_eq!(unchanged["hashed_files"], 0);
+        fixture.write("a.txt", "different length");
+        let changed = index
+            .check(&fixture.state, &fixture.input, &stop, false)
+            .unwrap();
+        assert_eq!(changed["hashed_files"], 1);
+        assert_eq!(changed["changed"], 1);
+        let forced = index
+            .check(&fixture.state, &fixture.input, &stop, true)
+            .unwrap();
+        assert_eq!(forced["hashed_files"], 2);
+        for _ in 4..10 {
+            let _ = index
+                .check(&fixture.state, &fixture.input, &stop, false)
+                .unwrap();
+        }
+        let periodic = index
+            .check(&fixture.state, &fixture.input, &stop, false)
+            .unwrap();
+        assert_eq!(periodic["hashed_files"], 2);
+    }
+
+    #[test]
+    fn restored_samples_rotate_and_reach_files_outside_the_first_three() {
+        let fixture = Fixture::new();
+        let stop = AtomicBool::new(false);
+        for name in ["a.txt", "b.txt", "c.txt", "d.txt"] {
+            fixture.write(name, "same contents");
+        }
+        capture(&fixture.state, &fixture.input, &stop).unwrap();
+        fixture.write("d.txt", "bad contents");
+        let first = restore_sample(&fixture.state, &fixture.input, &stop).unwrap();
+        assert_eq!(first["sampled_files"], 3);
+        assert_eq!(first["eligible_files"], 4);
+        let next = restore_sample(&fixture.state, &fixture.input, &stop).unwrap_err();
+        assert!(next.to_string().contains("d.txt"));
     }
 
     #[test]

@@ -260,6 +260,18 @@ impl App {
                 self.full_scan = Some(snapshot);
             }
         }
+        if update_scan
+            && event.source == "backup_verifier"
+            && event.topic == "backup_verifier.report"
+            && event.data.get("job_id").is_some()
+            && (self
+                .module_result
+                .as_ref()
+                .is_some_and(|current| current.get("job_id") == event.data.get("job_id"))
+                || (self.module_result.is_none() && self.form.module == "backup_verifier"))
+        {
+            self.module_result = Some(event.data.clone());
+        }
         self.next_seq += 1;
         if let Some(finding) = findings::finding_from(event, self.next_seq) {
             findings::push_finding(&mut self.findings, finding);
@@ -294,7 +306,19 @@ impl App {
                 "Запрошена остановка".to_string()
             }
             Ok(data) => {
-                self.module_result = data;
+                let superseded = data.as_ref().is_some_and(|reply| {
+                    reply["state"] == "running"
+                        && reply.get("job_id").is_some()
+                        && self.module_result.as_ref().is_some_and(|latest| {
+                            latest.get("job_id") == reply.get("job_id")
+                                && (latest["state"] != "running"
+                                    || latest["checked"].as_u64().unwrap_or(0)
+                                        > reply["checked"].as_u64().unwrap_or(0))
+                        })
+                });
+                if !superseded {
+                    self.module_result = data;
+                }
                 text::DONE_OK.to_string()
             }
             Err(reason) => {
@@ -523,36 +547,23 @@ impl App {
                             let count = args["paths"].as_array().map_or(0, Vec::len);
                             ui.small(format!("Выбрано путей: {count}"));
                             let mut action = None;
-                            ui.horizontal_wrapped(|ui| {
-                                if ui
-                                    .add_enabled(
-                                        can_start && self.supports_scan("scan.file"),
-                                        theme::primary("Проверить выбранное"),
-                                    )
-                                    .clicked()
-                                {
-                                    action = Some(Action::Run(
-                                        "antivirus".into(),
-                                        "scan.file".into(),
-                                        args.clone(),
-                                    ));
-                                }
-                                if ui
-                                    .add_enabled(
-                                        can_background,
-                                        egui::Button::new("Запустить в фоне"),
-                                    )
-                                    .clicked()
-                                {
-                                    let mut args = args;
+                            let background = self.supports_scan("scan.full");
+                            let (ready, command) = if background {
+                                (can_background, "scan.full")
+                            } else {
+                                (can_start && self.supports_scan("scan.file"), "scan.file")
+                            };
+                            if ui
+                                .add_enabled(ready, theme::primary("Проверить выбранное"))
+                                .clicked()
+                            {
+                                let mut args = args;
+                                if background {
                                     args["scope"] = json!("selected");
-                                    action = Some(Action::Run(
-                                        "antivirus".into(),
-                                        "scan.full".into(),
-                                        args,
-                                    ));
                                 }
-                            });
+                                action =
+                                    Some(Action::Run("antivirus".into(), command.into(), args));
+                            }
                             if action.is_some() {
                                 return action;
                             }
@@ -609,7 +620,10 @@ impl App {
                         return Some(Action::Run(
                             "antivirus".into(),
                             "scan.stop".into(),
-                            json!({}),
+                            self.full_scan
+                                .as_ref()
+                                .and_then(|scan| scan.id.as_ref())
+                                .map_or_else(|| json!({}), |id| json!({"id": id})),
                         ));
                     }
                 }
@@ -781,6 +795,9 @@ impl App {
         if let Some(result) = &self.module_result {
             if let Some(state) = result["state"].as_str() {
                 let (label, color) = match state {
+                    "running" => ("Проверка идёт", BLUE),
+                    "stopped" => ("Проверка остановлена", MUTED),
+                    "incomplete" => ("Проверка прервана", RED),
                     "captured" => ("Эталон сохранён", GREEN),
                     "verified" => ("Совпадает с эталоном", GREEN),
                     "differences" => ("Есть отличия от эталона", AMBER),
@@ -796,6 +813,8 @@ impl App {
                 ui.colored_label(color, label);
             }
             for (key, label) in [
+                ("checked", "Файлов обработано"),
+                ("reused_files", "Файлов из сохранённого прогресса"),
                 ("added", "Добавлено"),
                 ("changed", "Изменено"),
                 ("missing", "Отсутствует"),
@@ -833,7 +852,20 @@ impl App {
                     }
                 });
             self.form.sync(&self.modules);
-            let commands = self.commands_of(&self.form.module);
+            let mut commands = self.commands_of(&self.form.module);
+            if commands
+                .iter()
+                .any(|name| name == "backup.catalog_background")
+            {
+                commands
+                    .retain(|name| !matches!(name.as_str(), "backup.catalog" | "backup.verify"));
+                if matches!(
+                    self.form.command.as_str(),
+                    "backup.catalog" | "backup.verify"
+                ) {
+                    self.form.command.push_str("_background");
+                }
+            }
             egui::ComboBox::from_label(text::COMMAND)
                 .selected_text(self.form.command.as_str())
                 .show_ui(ui, |ui| {
@@ -859,6 +891,8 @@ impl App {
                 | "backup.catalog"
                 | "backup.verify"
                 | "backup.restore_sample"
+                | "backup.catalog_background"
+                | "backup.verify_background"
         );
         let cancel = matches!(
             command,
@@ -867,7 +901,11 @@ impl App {
         let no_args = cancel
             || matches!(
                 command,
-                "scan.stop" | "integrity.unwatch" | "winlog.collect"
+                "scan.stop"
+                    | "scan.status"
+                    | "integrity.unwatch"
+                    | "winlog.collect"
+                    | "backup.status"
             );
         if !selected_scan && !no_args && !selects_directory {
             ui.horizontal_wrapped(|ui| {
@@ -879,7 +917,10 @@ impl App {
             let label = ui.label("Абсолютный путь к одной разрешённой папке");
             ui.add(egui::TextEdit::singleline(&mut self.form.paths))
                 .labelled_by(label.id);
-            if matches!(command, "integrity.baseline" | "backup.catalog") {
+            if matches!(
+                command,
+                "integrity.baseline" | "backup.catalog" | "backup.catalog_background"
+            ) {
                 ui.small("Создавайте эталон только из проверенной копии данных.");
             }
         } else if !no_args {
