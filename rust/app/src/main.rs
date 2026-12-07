@@ -7,6 +7,7 @@ mod events;
 mod findings;
 mod form;
 mod text;
+mod theme;
 mod tray;
 mod worker;
 
@@ -28,7 +29,8 @@ fn main() -> eframe::Result {
         height: 32,
     };
     let viewport = egui::ViewportBuilder::default()
-        .with_inner_size([900.0, 600.0])
+        .with_inner_size([1040.0, 720.0])
+        .with_min_inner_size([560.0, 420.0])
         .with_title("AVScan")
         .with_icon(icon);
     let native = eframe::NativeOptions {

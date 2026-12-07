@@ -29,6 +29,7 @@ using av::host::Message;
 struct Outcome {
     bool ok = true;
     std::string error;
+    json::Value data{};
 };
 
 inline std::string toUtf8(const fs::path& p) {
@@ -246,6 +247,7 @@ private:
         r.id = id;
         r.payload.set("ok", json::Value::boolean(outcome.ok));
         if (!outcome.ok) r.payload.set("error", json::Value::string(outcome.error));
+        if (outcome.data.isObject()) r.payload.set("data", outcome.data);
         send(std::move(r));
     }
 

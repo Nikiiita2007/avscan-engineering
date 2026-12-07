@@ -65,6 +65,7 @@ fn violation(msg: impl Into<String>) -> HostError {
 pub struct CommandOutcome {
     pub ok: bool,
     pub error: Option<String>,
+    pub data: Option<Value>,
 }
 
 impl CommandOutcome {
@@ -72,6 +73,7 @@ impl CommandOutcome {
         Self {
             ok: false,
             error: Some(reason.into()),
+            data: None,
         }
     }
 }
@@ -476,7 +478,12 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             .and_then(Value::as_str)
             .map(str::to_string);
         // The requester may have given up waiting; that is fine.
-        let _ = reply.send(CommandOutcome { ok, error });
+        let data = msg
+            .payload
+            .get("data")
+            .filter(|value| value.is_object())
+            .cloned();
+        let _ = reply.send(CommandOutcome { ok, error, data });
         Ok(())
     }
 
@@ -738,7 +745,11 @@ mod tests {
             assert_eq!(command.payload["name"], "log.hunt");
             assert_eq!(command.payload["args"]["path"], "/tmp/x");
             let id = command.id.clone().unwrap();
-            let result = reply("command_result", json!({"ok": true})).with_id(id);
+            let result = reply(
+                "command_result",
+                json!({"ok": true, "data": {"scanned": 4}}),
+            )
+            .with_id(id);
             module.send(&result).await.unwrap();
             let stop = module.recv(WAIT).await.unwrap();
             assert_eq!(stop.msg_type, "stop");
@@ -764,6 +775,7 @@ mod tests {
         let denied = timeout(WAIT, denied_rx).await.unwrap().unwrap();
         assert!(!denied.ok);
         assert!(denied.error.is_some());
+        assert!(denied.data.is_none());
 
         let mut args = Map::new();
         args.insert("path".to_string(), json!("/tmp/x"));
@@ -776,6 +788,7 @@ mod tests {
         command_tx.send(command).await.unwrap();
         let outcome = timeout(WAIT, ok_rx).await.unwrap().unwrap();
         assert!(outcome.ok);
+        assert_eq!(outcome.data, Some(json!({"scanned": 4})));
 
         shutdown_tx.send(true).unwrap();
         let end = timeout(WAIT, runner).await.unwrap().unwrap();

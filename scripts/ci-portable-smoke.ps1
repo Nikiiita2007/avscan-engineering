@@ -29,6 +29,7 @@ function Invoke-ModuleCommand($BaseUrl, $Headers, $Module, $Name, $CommandArgs) 
     $result = Invoke-RestMethod -Method Post -Uri "$BaseUrl/modules/$Module/command" `
         -Headers $Headers -ContentType 'application/json' -Body $body -TimeoutSec 35
     if (-not $result.ok) { throw "$Module ${Name}: $($result.error)" }
+    return $result.data
 }
 
 function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow) {
@@ -79,10 +80,18 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
             $modules.Count -eq $moduleIds.Count -and ($running -join ',') -ceq ($moduleIds -join ',')
         }
 
-        Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.file' @{ paths = @($clean) }
-        Invoke-ModuleCommand $baseUrl $headers 'proc_scanner' 'system.audit' @{ signatures = $false }
+        $cleanReport = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.file' @{ paths = @($clean) }
+        if ($cleanReport.state -ne 'finished' -or $cleanReport.scanned -ne 1 -or $cleanReport.partial -ne $false) {
+            throw 'The clean scan returned incorrect counters'
+        }
+        $missing = Join-Path $scan 'missing.txt'
+        $partialReport = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.file' @{ paths = @($clean, $missing) }
+        if ($partialReport.scanned -ne 1 -or $partialReport.errors -ne 1 -or $partialReport.partial -ne $true) {
+            throw 'The mixed scan did not report a partial result'
+        }
+        $null = Invoke-ModuleCommand $baseUrl $headers 'proc_scanner' 'system.audit' @{ signatures = $false }
         if ($NativeWindow) {
-            Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.full' @{ paths = @($scan) }
+            $null = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.full' @{ paths = @($scan) }
         }
         Wait-ForCheck 'the expected scan and audit events' {
             $events = Invoke-RestMethod "$baseUrl/events/recent?limit=500" -Headers $headers -TimeoutSec 5
@@ -98,7 +107,8 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
                 $_.data.severity -eq 'critical' -and $_.data.rule -eq 'AVScan.Smoke.Marker'
             }
             $done = $events | Where-Object {
-                $_.topic -eq 'antivirus.scan_done' -and $_.data.state -eq 'finished' -and $_.data.flagged -eq 1
+                $_.topic -eq 'antivirus.scan_done' -and $_.data.state -eq 'finished' -and
+                $_.data.scanned -eq 2 -and $_.data.flagged -eq 1 -and $_.data.partial -eq $false
             }
             return [bool]($finding -and $done)
         }

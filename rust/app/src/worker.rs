@@ -41,7 +41,7 @@ pub struct Request {
 pub struct Done {
     pub module_id: String,
     pub command: String,
-    pub result: Result<(), String>,
+    pub result: Result<Option<Value>, String>,
 }
 
 pub enum Event {
