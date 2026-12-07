@@ -52,10 +52,10 @@ fn describe(error: ureq::Error) -> String {
     }
 }
 
-/// `{"ok": true}` is a success; otherwise the text of `error` is shown as it is.
-pub fn parse_outcome(value: &Value) -> Result<(), String> {
+/// Returns optional result details on success or the module's error on refusal.
+pub fn parse_outcome(value: &Value) -> Result<Option<Value>, String> {
     if value.get("ok").and_then(Value::as_bool).unwrap_or(false) {
-        return Ok(());
+        return Ok(value.get("data").filter(|data| data.is_object()).cloned());
     }
     let reason = value.get("error").and_then(Value::as_str);
     Err(reason.unwrap_or(text::REFUSED).to_string())
@@ -109,7 +109,7 @@ impl Api {
     }
 
     /// Sends a command and waits for the answer of the module (the server waits up to 30 s).
-    pub fn command(&self, module: &str, name: &str, args: &Value) -> Result<(), String> {
+    pub fn command(&self, module: &str, name: &str, args: &Value) -> Result<Option<Value>, String> {
         let url = format!("{}/modules/{module}/command", self.base);
         let request = self.slow.post(url.as_str());
         let request = request.header("Authorization", self.auth.as_str());
@@ -214,7 +214,12 @@ mod tests {
 
     #[test]
     fn a_command_answer_is_a_success_or_the_error_text() {
-        assert_eq!(parse_outcome(&json!({ "ok": true })), Ok(()));
+        assert_eq!(parse_outcome(&json!({ "ok": true })), Ok(None));
+        let data = json!({ "state": "finished", "partial": true, "errors": 1 });
+        assert_eq!(
+            parse_outcome(&json!({ "ok": true, "data": data })),
+            Ok(Some(data))
+        );
         let failed = parse_outcome(&json!({ "ok": false, "error": "too many scans" }));
         assert_eq!(failed, Err("too many scans".to_string()));
         assert!(parse_outcome(&json!({})).is_err());

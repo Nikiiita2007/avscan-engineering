@@ -235,7 +235,13 @@ async fn command(
     let queued = shared.lock().await.command(&id, request.name, request.args);
     let outcome = queued.map_err(fail)?;
     match tokio::time::timeout(COMMAND_TIMEOUT, outcome).await {
-        Ok(Ok(result)) => Ok(Json(json!({"ok": result.ok, "error": result.error}))),
+        Ok(Ok(result)) => {
+            let mut answer = json!({"ok": result.ok, "error": result.error});
+            if let Some(data) = result.data {
+                answer["data"] = data;
+            }
+            Ok(Json(answer))
+        }
         Ok(Err(_)) => Err((
             StatusCode::BAD_GATEWAY,
             Json(json!({"error": "module ended before it answered"})),
