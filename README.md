@@ -1,21 +1,39 @@
 # AVScan Engineering
 
-Учебный антивирусный сканер на C++20: ядро (SHA-256, Aho-Corasick, разбор PE, архивы), монитор Windows (IOCP, ETW), карантин, минимальный GUI, C API и заготовка хоста модулей.
-Это прототип, а не готовая защита: база сигнатур демонстрационная, подробности и ограничения в [MANUAL.md](MANUAL.md). Пошаговая инструкция для Windows: [docs/WINDOWS.md](docs/WINDOWS.md).
+Учебный Windows-сканер с ядром C++20 и оркестратором на Rust. Демонстрационная база сигнатур предназначена для изучения проекта. Используйте штатную защиту Windows.
+
+## Быстрый старт на Windows x64
+
+1. Скачайте `avscan-launcher-windows-x64.zip` на странице [Releases](https://github.com/Nikiiita2007/avscan-engineering/releases) и распакуйте всю папку `AVScan`.
+2. Откройте `avscan-app.exe` и подтвердите запрос UAC. На вкладке «Модули» должны запуститься `antivirus`, `proc_scanner`, `log_hunter` и `vuln_scanner`.
+3. Поместите безвредный файл в папку `AVScan-Scan` в профиле пользователя. На вкладке «Проверка» выберите `antivirus` → `scan.file` и укажите полный путь к файлу. События с находками видны на вкладке «Находки».
+
+Если окно не открывается, `avscan-launcher.exe` из того же ZIP открывает веб-панель. Состав комплекта, права и варианты запуска описаны в [руководстве по лаунчеру](docs/rust/LAUNCHER.md).
+
+| Файл релиза | Что скачать для вашей задачи |
+|---|---|
+| `avscan-launcher-windows-x64.zip` | Нативное окно Rust, консольный лаунчер, веб-панель и четыре модуля |
+| `avscan-windows-x64-msvc.zip` или `avscan-windows-x64-mingw.zip` | Отдельные приложения C++ — сканер, монитор, карантин и окно для проверки одного файла |
+| `avscan-*-x64.msi` | Установка приложений C++ со службой `AVScanMonitor`, которая запускается автоматически |
+| `SHA256SUMS.txt` | Контрольные суммы файлов. У опубликованного `v1.0.0` хэш портативного ZIP указан в метаданных файла GitHub Releases |
+
+Тег релиза относится ко всему комплекту. MSI использует версию C++-пакета, поэтому в `v1.0.0` он называется `avscan-0.4.0-x64.msi`.
 
 ## Что в репозитории
 
 | Часть | Где | Статус |
 |---|---|---|
+| Оркестратор, локальный API и веб-панель | `rust/crates/orchestrator` | входят в портативный комплект |
+| Нативное окно и лаунчер | `rust/app`, `rust/launcher` | входят в портативный комплект |
 | Ядро сканирования | `libs/core` | собирается и тестируется в CI |
 | Монитор (каталоги, ETW, служба) | `libs/monitor`, `avmonitor.exe` | CI проверяет сборку и smoke-тест; полная приёмка на Windows не проведена |
 | Карантин (зашифрованные улики) | `libs/quarantine`, `avquarantine.exe` | собирается и тестируется |
 | GUI (ручной скан одного файла) | `libs/gui`, `avgui.exe` | собирается; ручная проверка не проведена |
 | C API | `libs/capi`, `avscan_capi.dll`, [docs/CAPI.md](docs/CAPI.md) | собирается и тестируется |
 | Конфиг монитора и события JSON Lines | [docs/CONFIG.md](docs/CONFIG.md) | собирается и тестируется |
-| Ядро хоста модулей (JSON, манифесты, протокол, жизненный цикл) | `libs/host`, `modules/` | только библиотека и тесты |
+| C++-хост и именованные каналы Windows | `libs/host`, `avhost` | сборка и тесты. Цепочка через именованные каналы требует ручной приёмки |
 
-Хост модулей пока не приложение: нет транспорта на именованных каналах, запуска процессов и окна настройки. Три манифеста в `modules/` (`antivirus`, `vuln_parser`, `net_analyzer`) описывают планируемые модули, их исполняемых файлов ещё нет.
+Разработка и тесты Rust описаны в [rust/README.md](rust/README.md). Пошаговая [сборка Windows](docs/WINDOWS.md) и [приёмка релиза](docs/WINDOWS_RELEASE.md) описывают проверку комплекта.
 
 ## Сборка на Windows
 
@@ -45,7 +63,7 @@ ctest --test-dir build/windows -C Release --output-on-failure
 
 В `build\windows\Release`: `avscan.exe`, `avmonitor.exe`, `avquarantine.exe`, `avgui.exe`, `avscan_capi.dll`, `capi_test.exe`, `quality_tests.exe`, `config_events_tests.exe`, `host_tests.exe`. База `db\signatures.db` копируется рядом с `avscan`, `avmonitor` и `avgui`.
 
-`ctest` должен показать 5 тестов и «100% tests passed»: `core_selftest`, `quality`, `config_events`, `capi`, `host`. Если тестов меньше, вы собираете устаревшую копию репозитория или пресет без `AV_CAPI`.
+`ctest` должен показать 9 тестов и «100% tests passed» с настройками пресета по умолчанию. Список тестов есть в [инструкции для Windows](docs/WINDOWS.md#3-собрать-и-проверить).
 
 ## Запуск
 
@@ -68,7 +86,7 @@ cd C:\dev\avscan-engineering\build\windows\Release
 
 ## Хост модулей
 
-Код хоста лежит в `libs/host` (только заголовки), проверяется тестом `host_tests`. Что умеет ядро: строгий разбор JSON, кадры сообщений (4 байта длины и JSON, до 1 МиБ), проверка `module.json`, поиск модулей в каталоге, рукопожатие `hello`/`start`/`stop`/`ping`, шина событий с правом публикации только в собственном пространстве имён модуля.
+Ядро C++-хоста лежит в `libs/host`. Консольный `avhost` управляет модулями [через именованные каналы Windows](docs/PIPES.md). В портативном комплекте Rust-оркестратор напрямую запускает модули и общается с ними через stdin/stdout.
 
 Отключить можно опцией `-DAV_HOST=OFF`.
 
@@ -81,4 +99,4 @@ cd C:\dev\avscan-engineering\build\windows\Release
 - Linux: сборка, ASan/UBSan, libFuzzer.
 - Windows (MinGW + Wine): кросс-сборка и smoke-тесты, MSI.
 - Windows (MSVC + vcpkg): нативная сборка и тесты, кэш бинарных пакетов vcpkg.
-- Релиз (по тегу `v*`): архивы MSVC и MinGW, MSI, `SHA256SUMS.txt`.
+- Релиз по тегу `v*` публикует портативный ZIP, архивы MSVC и MinGW, MSI и общий `SHA256SUMS.txt` после успешных сборок и проверок.

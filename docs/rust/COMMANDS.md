@@ -53,11 +53,11 @@ SSE is live only, so a client that connects later would see nothing. The orchest
 Every route refuses requests that a web page could send, with 403, before the token is checked:
 - A `Host` header that is not `127.0.0.1`, `localhost` or `[::1]` (with any port) is a DNS rebinding attempt.
 - An `Origin` header must be exactly `http://` plus the `Host` value; a different address or port, `https://` and `null` are refused. Browsers send `Origin` on cross-site requests, so a foreign page cannot call the API.
-- Clients that send no `Origin`, such as curl and the CLI, are not affected. This does not replace the token: without a token every local program can still control the modules.
+- Clients that send no `Origin`, such as curl and the CLI, still authenticate with the API token.
 
 ## Authentication
-- Start the server with a token: `AVSCAN_TOKEN=<at least 16 characters> orchestrator serve` (or `--token`). Every route except `GET /health` then needs `Authorization: Bearer <token>`; otherwise the server answers 401.
-- Without a token the API is open to every local process. The server logs whether authentication is on.
+- Set `AVSCAN_TOKEN` to a token of at least 16 characters before running `orchestrator serve`. The process exits before opening a listener if the token is missing or too short.
+- Protected API requests require `Authorization: Bearer <token>` and return 401 if the token is missing or invalid. Health and the static web panel can load before authentication. `orchestrator validate` can run without a token.
 - The token is sent in clear text, which is acceptable only because the API binds to loopback. Do not put the token on a command line that other users can read; prefer the environment variable.
 - Client commands read the same `AVSCAN_TOKEN` (or `--token`) and send it automatically.
 ```sh

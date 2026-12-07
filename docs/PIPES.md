@@ -38,7 +38,7 @@ cycle.
 
 ## Trying it with avhost
 
-Start the orchestrator (`orchestrator serve`), then run in another console:
+Set `AVSCAN_TOKEN` to a token of at least 16 characters and start `orchestrator serve`. In another console, run:
 
 ```
 avhost --pipe \\.\pipe\avscan.log_hunter --manifest modules\log_hunter\module.json --command <capability> --args "{...}"
