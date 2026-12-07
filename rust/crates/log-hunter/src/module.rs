@@ -35,6 +35,7 @@ use crate::rules::Rules;
 pub const MODULE_ID: &str = "log_hunter";
 pub const IOC_TOPIC: &str = "log_hunter.ioc";
 pub const LOG_TOPIC: &str = "log_hunter.log";
+const WINDOWS_TOPIC: &str = "windows_event_adapter.batch";
 pub const CAPABILITIES: [&str; 2] = ["log.hunt", "report.mask_sensitive"];
 const HOST_API: i64 = 1;
 const HUNT_COMMAND: &str = "log.hunt";
@@ -243,6 +244,79 @@ enum Exit {
     Closed,
 }
 
+#[derive(Default)]
+struct WindowsSeen {
+    records: std::collections::VecDeque<(&'static str, u64, u64)>,
+}
+
+impl WindowsSeen {
+    fn accept(&mut self, data: &Value) -> Option<(&'static str, usize)> {
+        let channel = match data.get("channel")?.as_str()? {
+            "System" => "System",
+            "Security" => "Security",
+            _ => return None,
+        };
+        let records = data.get("records")?.as_array()?;
+        let mut count = 0;
+        for item in records.iter().take(64) {
+            let Some(id) = item.get("record_id").and_then(Value::as_u64) else {
+                continue;
+            };
+            let Some(time) = item.get("timestamp_unix_ms").and_then(Value::as_u64) else {
+                continue;
+            };
+            let code = item.get("event_id").and_then(Value::as_u64);
+            let provider = item.get("provider").and_then(Value::as_str);
+            let matched = match channel {
+                "System" => code == Some(7045) && provider == Some("Service Control Manager"),
+                "Security" => {
+                    code == Some(4625) && provider == Some("Microsoft-Windows-Security-Auditing")
+                }
+                _ => false,
+            };
+            let key = (channel, id, time);
+            if matched && !self.records.contains(&key) {
+                if self.records.len() >= 512 {
+                    self.records.pop_front();
+                }
+                self.records.push_back(key);
+                count += 1;
+            }
+        }
+        (count >= if channel == "Security" { 5 } else { 1 }).then_some((channel, count))
+    }
+
+    fn event(&mut self, msg: &Message, out: &Out) -> Result<(), ModuleError> {
+        if msg.payload["topic"] != WINDOWS_TOPIC || msg.payload["source"] != "windows_event_adapter"
+        {
+            return Ok(());
+        }
+        let Some((channel, count)) = self.accept(&msg.payload["data"]) else {
+            return Ok(());
+        };
+        let (rule, severity, label) = if channel == "Security" {
+            (
+                "windows.logon_failures",
+                "medium",
+                "Windows logon failures in one batch",
+            )
+        } else {
+            (
+                "windows.service_installations",
+                "low",
+                "Windows service installations",
+            )
+        };
+        out.event(
+            IOC_TOPIC,
+            json!({
+                "rule": rule, "severity": severity, "channel": channel, "count": count,
+                "message": format!("{label}: {count}"),
+            }),
+        )
+    }
+}
+
 fn serve<R: Read>(
     input: &mut R,
     frames: &mut FrameReader,
@@ -251,6 +325,7 @@ fn serve<R: Read>(
     sink: &AlertSink,
     workers: &mut Workers,
 ) -> Result<Exit, ModuleError> {
+    let mut windows = WindowsSeen::default();
     while let Some(msg) = recv(input, frames)? {
         match msg.msg_type.as_str() {
             "ping" => {
@@ -259,6 +334,7 @@ fn serve<R: Read>(
                 out.send(&pong)?;
             }
             "command" => handle_command(&msg, out, config, sink, workers)?,
+            "event" => windows.event(&msg, out)?,
             "stop" => return Ok(Exit::Stop),
             _ => {}
         }
@@ -347,6 +423,28 @@ mod tests {
     use std::time::Duration;
 
     use avscan_manifest::{parse_manifest, HOST_API_VERSION};
+
+    #[test]
+    fn windows_batch_checks_provider_and_deduplicates_before_counting() {
+        let records = (1..=5)
+            .map(|id| {
+                json!({
+                    "event_id": 4625,
+                    "provider": "Microsoft-Windows-Security-Auditing",
+                    "record_id": id,
+                    "timestamp_unix_ms": 1000
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut detector = WindowsSeen::default();
+        let data = json!({"channel": "Security", "records": records});
+        assert_eq!(detector.accept(&data), Some(("Security", 5)));
+        assert_eq!(detector.accept(&data), None);
+
+        let mut wrong_provider = data;
+        wrong_provider["records"][0]["provider"] = json!("Unrelated source");
+        assert_eq!(WindowsSeen::default().accept(&wrong_provider), None);
+    }
 
     #[derive(Clone, Default)]
     struct SharedBuf(Arc<Mutex<Vec<u8>>>);

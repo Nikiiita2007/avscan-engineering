@@ -119,6 +119,7 @@ pub struct App {
     export_status: Option<Result<PathBuf, String>>,
     running: u32,
     note: Option<(bool, String)>,
+    module_result: Option<Value>,
     findings: Vec<Finding>,
     next_seq: u64,
     filter: Filter,
@@ -157,6 +158,7 @@ impl App {
             export_status: None,
             running: 0,
             note: None,
+            module_result: None,
             findings: Vec::new(),
             next_seq: 0,
             filter: Filter::default(),
@@ -235,6 +237,7 @@ impl App {
             worker.send(Command::Run(request));
             self.running += 1;
             self.note = None;
+            self.module_result = None;
         }
     }
 
@@ -290,8 +293,14 @@ impl App {
             Ok(_) if done.module_id == "antivirus" && done.command == "scan.stop" => {
                 "Запрошена остановка".to_string()
             }
-            Ok(_) => text::DONE_OK.to_string(),
-            Err(reason) => reason,
+            Ok(data) => {
+                self.module_result = data;
+                text::DONE_OK.to_string()
+            }
+            Err(reason) => {
+                self.module_result = None;
+                reason
+            }
         };
         let head = format!("{}, {}", done.module_id, done.command);
         self.note = Some((ok, format!("{head}: {detail}")));
@@ -769,6 +778,46 @@ impl App {
         if let Some((ok, message)) = &self.note {
             ui.colored_label(if *ok { MUTED } else { RED }, message);
         }
+        if let Some(result) = &self.module_result {
+            if let Some(state) = result["state"].as_str() {
+                let (label, color) = match state {
+                    "captured" => ("Эталон сохранён", GREEN),
+                    "verified" => ("Совпадает с эталоном", GREEN),
+                    "differences" => ("Есть отличия от эталона", AMBER),
+                    "restored" => ("Пробное восстановление завершено", GREEN),
+                    "watching" => ("Наблюдение включено", GREEN),
+                    "unwatched" => ("Наблюдение выключено", MUTED),
+                    "collected" => ("Журналы прочитаны", GREEN),
+                    "partial" => ("Журналы прочитаны частично", AMBER),
+                    "canceling" => ("Запрошена остановка", MUTED),
+                    "idle" => ("Активной операции нет", MUTED),
+                    _ => (state, MUTED),
+                };
+                ui.colored_label(color, label);
+            }
+            for (key, label) in [
+                ("added", "Добавлено"),
+                ("changed", "Изменено"),
+                ("missing", "Отсутствует"),
+                ("records", "Событий прочитано"),
+                ("skipped_links", "Пропущено ссылок и специальных файлов"),
+            ] {
+                if let Some(count) = result[key].as_u64() {
+                    ui.label(format!("{label} — {count}"));
+                }
+            }
+            if let Some(destination) = result["destination"].as_str() {
+                ui.label("Папка пробного восстановления");
+                ui.add(egui::Label::new(destination).selectable(true));
+            }
+            egui::CollapsingHeader::new("Подробности результата").show(ui, |ui| {
+                egui::ScrollArea::vertical()
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        ui.monospace(serde_json::to_string_pretty(result).unwrap_or_default())
+                    });
+            });
+        }
         action
     }
 
@@ -801,14 +850,39 @@ impl App {
         let antivirus = self.form.module == "antivirus";
         let selected_scan =
             antivirus && matches!(self.form.command.as_str(), "scan.file" | "scan.full");
-        let stop_scan = antivirus && self.form.command == "scan.stop";
-        if !selected_scan && !stop_scan {
+        let command = self.form.command.as_str();
+        let selects_directory = matches!(
+            command,
+            "integrity.baseline"
+                | "integrity.check"
+                | "integrity.watch"
+                | "backup.catalog"
+                | "backup.verify"
+                | "backup.restore_sample"
+        );
+        let cancel = matches!(
+            command,
+            "integrity.cancel" | "backup.cancel" | "winlog.cancel"
+        );
+        let no_args = cancel
+            || matches!(
+                command,
+                "scan.stop" | "integrity.unwatch" | "winlog.collect"
+            );
+        if !selected_scan && !no_args && !selects_directory {
             ui.horizontal_wrapped(|ui| {
                 ui.label(text::ARG_NAME);
                 ui.text_edit_singleline(&mut self.form.arg_name);
             });
         }
-        if !stop_scan {
+        if selects_directory {
+            let label = ui.label("Абсолютный путь к одной разрешённой папке");
+            ui.add(egui::TextEdit::singleline(&mut self.form.paths))
+                .labelled_by(label.id);
+            if matches!(command, "integrity.baseline" | "backup.catalog") {
+                ui.small("Создавайте эталон только из проверенной копии данных.");
+            }
+        } else if !no_args {
             let label = ui.label(text::PATHS);
             ui.add(egui::TextEdit::multiline(&mut self.form.paths).desired_rows(2))
                 .labelled_by(label.id);
@@ -829,13 +903,24 @@ impl App {
                     None
                 }
             }
-        } else if stop_scan {
+        } else if no_args {
             Some(json!({}))
+        } else if selects_directory {
+            match selected_scan_args(&self.form.paths) {
+                Ok(args)
+                    if args["paths"]
+                        .as_array()
+                        .is_some_and(|paths| paths.len() == 1) =>
+                {
+                    Some(args)
+                }
+                _ => None,
+            }
         } else {
             Some(self.form.args())
         };
         let ready = matches!(self.phase, Phase::Running)
-            && self.running == 0
+            && (self.running == 0 || cancel)
             && !self.form.command.is_empty()
             && args.is_some();
         let mut action = None;

@@ -9,7 +9,7 @@
   "permissions": ["fs.read"],
   "events": {
     "publishes": ["log_hunter.ioc", "log_hunter.log"],
-    "subscribes": ["host.shutdown"]
+    "subscribes": ["host.shutdown", "windows_event_adapter.batch"]
   },
   "restart": { "policy": "on_failure", "max_restarts": 2 },
   "config": { "paths": ["/var/log/auth.log"], "follow": false, "mask_secrets": true }

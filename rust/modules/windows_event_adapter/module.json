@@ -1,0 +1,35 @@
+{
+  "id": "windows_event_adapter",
+  "name": "Windows Event Log",
+  "version": "0.1.0",
+  "api_version": 1,
+  "entry": {
+    "exe": "windows-event-adapter.exe"
+  },
+  "capabilities": [
+    "winlog.collect",
+    "winlog.cancel"
+  ],
+  "permissions": [
+    "fs.read",
+    "fs.write"
+  ],
+  "events": {
+    "publishes": [
+      "windows_event_adapter.report",
+      "windows_event_adapter.batch"
+    ],
+    "subscribes": []
+  },
+  "restart": {
+    "policy": "on_failure",
+    "max_restarts": 2
+  },
+  "config": {
+    "channels": [
+      "Application",
+      "System"
+    ],
+    "poll_seconds": 15
+  }
+}

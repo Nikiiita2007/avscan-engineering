@@ -231,6 +231,14 @@
     updateScanScope();
   }
 
+  function noCheckArgs(name) {
+    return ['scan.stop', 'integrity.unwatch', 'winlog.collect', 'integrity.cancel', 'backup.cancel', 'winlog.cancel'].includes(name);
+  }
+
+  function selectsDirectory(name) {
+    return ['integrity.baseline', 'integrity.check', 'integrity.watch', 'backup.catalog', 'backup.verify', 'backup.restore_sample'].includes(name);
+  }
+
   function updateScanScope() {
     const module = state.modules.find((m) => m.id === $('chk-module').value);
     const name = $('chk-command').value;
@@ -238,8 +246,10 @@
     const full = antivirus && name === 'scan.full';
     const all = full && $('chk-scope').value === 'all';
     $('chk-scope-label').hidden = !full;
-    $('chk-arg-label').hidden = Boolean(antivirus);
-    $('chk-paths-label').hidden = Boolean(all || (antivirus && name === 'scan.stop'));
+    const directory = selectsDirectory(name);
+    $('chk-arg-label').hidden = Boolean(antivirus || noCheckArgs(name) || directory);
+    $('chk-paths-label').hidden = Boolean(all || noCheckArgs(name));
+    setText('chk-paths-caption', directory ? 'Абсолютный путь к одной разрешённой папке' : 'Пути, по одному в строке');
     $('chk-roots').hidden = !all;
     if (all) {
       const roots = module.scan_roots || [];
@@ -250,7 +260,7 @@
   function openCheck(id) {
     $('chk-module').value = id;
     fillCommands();
-    $('chk-paths').focus();
+    ($('chk-paths-label').hidden ? $('chk-command') : $('chk-paths')).focus();
     $('check-form').scrollIntoView({ block: 'center' });
   }
 
@@ -279,9 +289,17 @@
         args.paths = lines;
         if (name === 'scan.full') args.scope = 'selected';
       }
-    } else if (!(id === 'antivirus' && name === 'scan.stop') && lines.length && argName) {
+    } else if (selectsDirectory(name)) {
+      if (lines.length !== 1) {
+        say('Укажите ровно одну папку.');
+        return;
+      }
+      args.paths = lines;
+    } else if (!noCheckArgs(name) && lines.length && argName) {
       args[argName] = lines;
     }
+    $('chk-result-details').hidden = true;
+    setText('chk-result', '');
     checkAbort = new AbortController();
     $('chk-run').disabled = true;
     $('chk-cancel').hidden = false;
@@ -293,8 +311,14 @@
     }, 1000);
     try {
       const res = await api('/modules/' + encodeURIComponent(id) + '/command', { method: 'POST', body: { name, args }, signal: checkAbort.signal });
-      if (res.status === 200 && res.data && res.data.ok) say('Команда ' + name + ' выполнена. Находки появятся в ленте.');
-      else if (res.status === 200) say('Модуль вернул ошибку: ' + (res.data && res.data.error ? res.data.error : 'без описания') + '.');
+      if (res.status === 200 && res.data && res.data.ok) {
+        say('Команда ' + name + ' выполнена.');
+        if (res.data.data != null) {
+          $('chk-result-details').hidden = false;
+          $('chk-result-details').open = true;
+          setText('chk-result', JSON.stringify(res.data.data, null, 2));
+        }
+      } else if (res.status === 200) say('Модуль вернул ошибку: ' + (res.data && res.data.error ? res.data.error : 'без описания') + '.');
       else reportHttp(res.status, res.data);
     } catch (error) {
       if (error && error.name === 'AbortError') say('Ожидание отменено. Модуль мог продолжить работу.');

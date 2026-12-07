@@ -1,0 +1,33 @@
+{
+  "id": "backup_verifier",
+  "name": "Backup Verifier",
+  "version": "0.1.0",
+  "api_version": 1,
+  "entry": {
+    "exe": "backup-verifier.exe"
+  },
+  "capabilities": [
+    "backup.catalog",
+    "backup.verify",
+    "backup.restore_sample",
+    "backup.cancel"
+  ],
+  "permissions": [
+    "fs.read",
+    "fs.write"
+  ],
+  "events": {
+    "publishes": [
+      "backup_verifier.report",
+      "backup_verifier.finding"
+    ],
+    "subscribes": []
+  },
+  "restart": {
+    "policy": "on_failure",
+    "max_restarts": 2
+  },
+  "config": {
+    "command_roots": []
+  }
+}

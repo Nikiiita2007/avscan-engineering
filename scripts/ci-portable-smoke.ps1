@@ -6,8 +6,10 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = Join-Path ([IO.Path]::GetTempPath()) "avscan smoke $([guid]::NewGuid().ToString('N'))"
 $package = Join-Path $root 'AVScan'
-$moduleIds = @('antivirus', 'log_hunter', 'proc_scanner', 'vuln_scanner')
-$processNames = @('orchestrator', 'log-hunter', 'vuln-scanner', 'avscan-module', 'proc-scanner')
+$moduleIds = @('antivirus', 'backup_verifier', 'integrity_monitor', 'log_hunter',
+    'proc_scanner', 'vuln_scanner', 'windows_event_adapter')
+$processNames = @('orchestrator', 'log-hunter', 'vuln-scanner', 'avscan-module', 'proc-scanner',
+    'integrity-monitor', 'backup-verifier', 'windows-event-adapter')
 
 function Get-PackagedChildren {
     Get-Process -Name $processNames -ErrorAction SilentlyContinue | Where-Object {
@@ -76,7 +78,7 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
         if ($historyDenied.StatusCode -ne 401) { throw 'Scan history answered without a token' }
         $token = (Get-Content -Raw -LiteralPath (Join-Path $data 'token')).Trim()
         $headers = @{ Authorization = "Bearer $token" }
-        Wait-ForCheck 'all four expected modules to be running' {
+        Wait-ForCheck 'all expected modules to be running' {
             $modules = Invoke-RestMethod "$baseUrl/modules" -Headers $headers -TimeoutSec 5
             $running = @($modules | Where-Object state -eq 'running' | ForEach-Object id | Sort-Object)
             $modules.Count -eq $moduleIds.Count -and ($running -join ',') -ceq ($moduleIds -join ',')
@@ -135,6 +137,59 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
         if (-not $record -or $record.scope -ne 'selected' -or $record.path_count -ne 2 -or -not $record.partial) {
             throw 'Scan history lost the scope or counters for a partial scan'
         }
+        $integrity = Join-Path $scan 'integrity'
+        $backup = Join-Path $scan 'backup'
+        New-Item -ItemType Directory -Path $integrity, $backup | Out-Null
+        $tracked = Join-Path $integrity 'tracked.txt'
+        $backupFile = Join-Path $backup 'backup.txt'
+        Set-Content -LiteralPath $tracked -Value 'original'
+        Set-Content -LiteralPath $backupFile -Value 'recover me'
+        $targets = @{ paths = @($integrity) }
+        $baseline = Invoke-ModuleCommand $baseUrl $headers 'integrity_monitor' 'integrity.baseline' $targets
+        if ($baseline.state -ne 'captured' -or $baseline.files -ne 1) { throw 'Integrity baseline was not recorded' }
+        Set-Content -LiteralPath $tracked -Value 'modified'
+        Set-Content -LiteralPath (Join-Path $integrity 'new.txt') -Value 'new'
+        $difference = Invoke-ModuleCommand $baseUrl $headers 'integrity_monitor' 'integrity.check' $targets
+        if ($difference.state -ne 'differences' -or $difference.changed -ne 1 -or $difference.added -ne 1) {
+            throw 'Integrity check did not report added and changed files'
+        }
+
+        $backupTargets = @{ paths = @($backup) }
+        $catalogue = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' 'backup.catalog' $backupTargets
+        $verified = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' 'backup.verify' $backupTargets
+        $sample = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' 'backup.restore_sample' $backupTargets
+        if ($catalogue.state -ne 'captured' -or $verified.state -ne 'verified' -or
+            $sample.state -ne 'restored' -or $sample.files.Count -ne 1 -or
+            (Get-Content -Raw -LiteralPath (Join-Path $sample.destination 'sample-1.bin')).Trim() -ne 'recover me') {
+            throw 'Backup verification or sample restore failed'
+        }
+        Set-Content -LiteralPath $backupFile -Value 'modified backup'
+        $recheck = Invoke-ModuleCommand $baseUrl $headers 'backup_verifier' 'backup.verify' $backupTargets
+        if ($recheck.state -ne 'differences' -or $recheck.changed -ne 1) {
+            throw 'Backup verifier accepted a modified file'
+        }
+
+        Wait-ForCheck 'Windows adapter to read Application and System' {
+            try {
+                $logs = Invoke-ModuleCommand $baseUrl $headers 'windows_event_adapter' 'winlog.collect' @{}
+            } catch {
+                if ($_.Exception.Message -like '*operation in progress*') { return $false }
+                throw
+            }
+            $errors = @($logs.channels | Where-Object error)
+            if ($errors.Count -gt 0) { throw ($errors | ConvertTo-Json -Compress) }
+            $readChannels = @($logs.channels | ForEach-Object channel | Sort-Object)
+            if (($readChannels -join ',') -cne 'Application,System') { throw 'Windows adapter lost a configured channel' }
+            $checkpoints = Join-Path $data 'modules/windows_event_adapter/checkpoints.json'
+            if (-not (Test-Path -LiteralPath $checkpoints)) { return $false }
+            $events = Invoke-RestMethod "$baseUrl/events/recent?limit=500" -Headers $headers -TimeoutSec 5
+            $batches = @($events | Where-Object {
+                $_.source -eq 'windows_event_adapter' -and $_.topic -eq 'windows_event_adapter.batch' -and
+                $_.data.records.Count -gt 0
+            })
+            return $batches.Count -gt 0
+        }
+
         if ($NativeWindow) {
             $full = $scanHistory.scans | Where-Object command -eq 'scan.full'
             if (-not $full -or $full.scope -ne 'all' -or $full.path_count -ne 1 -or $full.flagged -ne 1) {
