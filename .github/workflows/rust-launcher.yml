@@ -116,7 +116,7 @@ jobs:
           name: cpp-modules
           path: dist/cpp
       - name: Build the orchestrator and the modules
-        run: cargo build --release --locked --manifest-path rust/Cargo.toml -p avscan-orchestrator -p log-hunter -p vuln-scanner
+        run: cargo build --release --locked --manifest-path rust/Cargo.toml -p avscan-orchestrator -p log-hunter -p vuln-scanner -p avscan-maintenance
       - name: Build the launcher
         run: cargo build --release --locked --manifest-path rust/launcher/Cargo.toml
       - name: Build the window
@@ -126,7 +126,7 @@ jobs:
         run: |
           $dst = 'dist/AVScan'
           New-Item -ItemType Directory -Force "$dst/bin", "$dst/manifests", "$dst/db" | Out-Null
-          foreach ($name in 'orchestrator', 'log-hunter', 'vuln-scanner') {
+          foreach ($name in 'orchestrator', 'log-hunter', 'vuln-scanner', 'integrity-monitor', 'windows-event-adapter', 'backup-verifier') {
             Copy-Item "rust/target/release/$name.exe" "$dst/bin/"
           }
           Copy-Item dist/cpp/*.exe "$dst/bin/"
@@ -138,6 +138,9 @@ jobs:
           Copy-Item rust/modules/vuln_scanner/module.json "$dst/manifests/vuln_scanner.json"
           Copy-Item rust/modules/antivirus/module.json "$dst/manifests/antivirus.json"
           Copy-Item rust/modules/proc_scanner/module.json "$dst/manifests/proc_scanner.json"
+          foreach ($name in 'integrity_monitor', 'windows_event_adapter', 'backup_verifier') {
+            Copy-Item "rust/modules/$name/module.json" "$dst/manifests/$name.json"
+          }
           Copy-Item rust/launcher/dist/README.txt "$dst/README.txt"
           Get-ChildItem -Recurse $dst | Select-Object FullName, Length
       - name: Check the administrator manifest of both programs

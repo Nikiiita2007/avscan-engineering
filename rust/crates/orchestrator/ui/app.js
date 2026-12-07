@@ -23,6 +23,9 @@
   let modulesKey = '';
   let hovering = false;
   let renderPending = false;
+  let renderQueued = false;
+  let currentScan = null;
+  let currentBackup = null;
   let argTouched = false;
   let streamAbort = null;
   let checkAbort = null;
@@ -225,10 +228,21 @@
     const select = $('chk-command');
     const previous = select.value;
     const caps = m ? m.capabilities || [] : [];
-    select.replaceChildren(...caps.map((c) => h('option', { value: c, text: c })));
-    if (caps.includes(previous)) select.value = previous;
+    const commands = caps.filter((name) =>
+      !(name === 'scan.file' && caps.includes('scan.full')) &&
+      !(['backup.catalog', 'backup.verify'].includes(name) && caps.includes(name + '_background')));
+    select.replaceChildren(...commands.map((c) => h('option', { value: c, text: c })));
+    if (commands.includes(previous)) select.value = previous;
     if (m && !argTouched) $('chk-arg').value = m.id.includes('net') ? 'pcap_paths' : 'paths';
     updateScanScope();
+  }
+
+  function noCheckArgs(name) {
+    return ['scan.stop', 'scan.status', 'backup.status', 'integrity.unwatch', 'winlog.collect', 'integrity.cancel', 'backup.cancel', 'winlog.cancel'].includes(name);
+  }
+
+  function selectsDirectory(name) {
+    return ['integrity.baseline', 'integrity.check', 'integrity.watch', 'backup.catalog', 'backup.verify', 'backup.restore_sample', 'backup.catalog_background', 'backup.verify_background'].includes(name);
   }
 
   function updateScanScope() {
@@ -238,8 +252,10 @@
     const full = antivirus && name === 'scan.full';
     const all = full && $('chk-scope').value === 'all';
     $('chk-scope-label').hidden = !full;
-    $('chk-arg-label').hidden = Boolean(antivirus);
-    $('chk-paths-label').hidden = Boolean(all || (antivirus && name === 'scan.stop'));
+    const directory = selectsDirectory(name);
+    $('chk-arg-label').hidden = Boolean(antivirus || noCheckArgs(name) || directory);
+    $('chk-paths-label').hidden = Boolean(all || noCheckArgs(name));
+    setText('chk-paths-caption', directory ? 'Абсолютный путь к одной разрешённой папке' : 'Пути, по одному в строке');
     $('chk-roots').hidden = !all;
     if (all) {
       const roots = module.scan_roots || [];
@@ -250,7 +266,7 @@
   function openCheck(id) {
     $('chk-module').value = id;
     fillCommands();
-    $('chk-paths').focus();
+    ($('chk-paths-label').hidden ? $('chk-command') : $('chk-paths')).focus();
     $('check-form').scrollIntoView({ block: 'center' });
   }
 
@@ -279,9 +295,17 @@
         args.paths = lines;
         if (name === 'scan.full') args.scope = 'selected';
       }
-    } else if (!(id === 'antivirus' && name === 'scan.stop') && lines.length && argName) {
+    } else if (selectsDirectory(name)) {
+      if (lines.length !== 1) {
+        say('Укажите ровно одну папку.');
+        return;
+      }
+      args.paths = lines;
+    } else if (!noCheckArgs(name) && lines.length && argName) {
       args[argName] = lines;
     }
+    $('chk-result-details').hidden = true;
+    setText('chk-result', '');
     checkAbort = new AbortController();
     $('chk-run').disabled = true;
     $('chk-cancel').hidden = false;
@@ -293,8 +317,20 @@
     }, 1000);
     try {
       const res = await api('/modules/' + encodeURIComponent(id) + '/command', { method: 'POST', body: { name, args }, signal: checkAbort.signal });
-      if (res.status === 200 && res.data && res.data.ok) say('Команда ' + name + ' выполнена. Находки появятся в ленте.');
-      else if (res.status === 200) say('Модуль вернул ошибку: ' + (res.data && res.data.error ? res.data.error : 'без описания') + '.');
+      if (res.status === 200 && res.data && res.data.ok) {
+        say(name === 'scan.full' ? 'Проверка запущена.' : 'Команда ' + name + ' выполнена.');
+        if ((name === 'scan.full' || name === 'scan.status') && res.data.data) {
+          const report = res.data.data;
+          if (!currentScan || currentScan.id !== report.id || name === 'scan.status') showScan(report);
+        }
+        if (res.data.data?.job_id && id === 'backup_verifier') {
+          showBackup(res.data.data);
+        } else if (res.data.data != null && name !== 'scan.full' && name !== 'scan.status') {
+          $('chk-result-details').hidden = false;
+          $('chk-result-details').open = true;
+          setText('chk-result', JSON.stringify(res.data.data, null, 2));
+        }
+      } else if (res.status === 200) say('Модуль вернул ошибку: ' + (res.data && res.data.error ? res.data.error : 'без описания') + '.');
       else reportHttp(res.status, res.data);
     } catch (error) {
       if (error && error.name === 'AbortError') say('Ожидание отменено. Модуль мог продолжить работу.');
@@ -306,6 +342,52 @@
       $('chk-cancel').hidden = true;
       $('chk-run').disabled = $('chk-module').options.length === 0;
     }
+  }
+
+  function showScan(report) {
+    if (!report || !report.id || !report.state) return;
+    if (currentScan && currentScan.id === report.id && currentScan.state !== 'running' && report.state === 'running') return;
+    currentScan = report;
+    const label = { running: 'Проверка идёт', finished: 'Проверка завершена', stopped: 'Проверка остановлена', failed: 'Сбой проверки' };
+    const counts = 'Проверено ' + report.scanned + ', находок ' + report.flagged + ', пропущено ' + report.skipped + ', ошибок ' + report.errors;
+    setText('chk-progress', (label[report.state] || report.state) + '. ' + counts + (report.partial ? '. Результат частичный.' : '.'));
+    $('chk-stop-scan').hidden = report.state !== 'running';
+    $('chk-stop-scan').disabled = false;
+  }
+
+  async function refreshBackgroundScan() {
+    try {
+      const res = await api('/modules/antivirus/command', { method: 'POST', body: { name: 'scan.status', args: {} } });
+      if (res.ok && res.data?.ok) showScan(res.data.data);
+    } catch {
+      // The stream and module list already report connection errors.
+    }
+  }
+
+  async function stopBackgroundScan() {
+    if (!currentScan || currentScan.state !== 'running') return;
+    const { id } = currentScan;
+    $('chk-stop-scan').disabled = true;
+    try {
+      const res = await api('/modules/antivirus/command', { method: 'POST', body: { name: 'scan.stop', args: { id } } });
+      if (res.status === 200 && res.data?.ok) {
+        if (currentScan.id === id && currentScan.state === 'running') say('Запрошена остановка проверки.');
+        return;
+      }
+      reportHttp(res.status, res.data);
+    } catch {
+      markUnreachable();
+    }
+    $('chk-stop-scan').disabled = false;
+  }
+
+  function showBackup(report) {
+    if (currentBackup?.job_id === report.job_id && report.state === 'running' &&
+      (currentBackup.state !== 'running' || currentBackup.checked > report.checked)) return;
+    currentBackup = report;
+    $('chk-result-details').hidden = false;
+    $('chk-result-details').open = true;
+    setText('chk-result', JSON.stringify(report, null, 2));
   }
 
   // ---- events and findings ----
@@ -330,6 +412,13 @@
     const when = new Date();
     const source = String(ev.source);
     const topic = String(ev.topic);
+    if (source === 'antivirus' && (topic === 'antivirus.progress' || topic === 'antivirus.scan_done')) {
+      showScan(data);
+    }
+    if (!fromHistory && source === 'backup_verifier' && topic === 'backup_verifier.report' &&
+        data.job_id && (currentBackup?.job_id === data.job_id || $('chk-module').value === source)) {
+      showBackup(data);
+    }
     state.raw.push({ when, source, topic, data });
     if (state.raw.length > MAX_RAW) state.raw.shift();
     const sev = typeof data.severity === 'string' ? data.severity.toLowerCase() : '';
@@ -339,6 +428,7 @@
       if (!fromHistory && (sev === 'critical' || sev === 'high')) state.live[sev] += 1;
       if (!fromHistory && sev === 'critical') setText('critical', 'Критическая находка: ' + (data.rule || topic) + ' (' + source + ').');
     }
+    if (SEV[sev]) renderPending = true;
     scheduleRender();
   }
 
@@ -347,10 +437,14 @@
   }
 
   function scheduleRender() {
-    renderRaw();
-    renderSummary();
-    if (busy()) renderPending = true;
-    else renderFindings();
+    if (renderQueued) return;
+    renderQueued = true;
+    requestAnimationFrame(() => {
+      renderQueued = false;
+      if ($('dev').open) renderRaw();
+      renderSummary();
+      if (renderPending && !busy()) renderFindings();
+    });
   }
 
   function matches(f) {
@@ -389,11 +483,22 @@
           h('td', null, h('span', { class: 'sev sev-' + f.sev }, h('span', { 'aria-hidden': 'true', text: s.icon + ' ' }), s.label)),
           h('td', { text: f.rule || '-' }),
           h('td', { text: f.source }),
-          h('td', null, h('details', null, h('summary', { text: brief(f.data) }), h('pre', { text: JSON.stringify(f.data, null, 2) })))),
+          h('td', null, findingDetails(f.data))),
       );
     }
     $('find-empty').hidden = rows.length > 0;
     $('find-empty').textContent = state.findings.length ? 'Нет находок, подходящих под фильтры.' : 'Находок нет с момента открытия панели.';
+  }
+
+  function findingDetails(data) {
+    const details = h('details', null, h('summary', { text: brief(data) }));
+    details.addEventListener('toggle', () => {
+      if (details.open && details.children.length === 1) {
+        details.append(h('pre', { text: JSON.stringify(data, null, 2) }));
+      }
+      if (!busy() && renderPending) scheduleRender();
+    });
+    return details;
   }
 
   function renderRaw() {
@@ -479,6 +584,7 @@
           }
           seen = true;
           delay = 1000;
+          refreshBackgroundScan();
           await readSse(res.body);
           markUnreachable();
         }
@@ -578,6 +684,8 @@
       if (checkAbort) checkAbort.abort();
     });
     $('chk-module').addEventListener('change', fillCommands);
+    $('chk-stop-scan').addEventListener('click', stopBackgroundScan);
+    $('dev').addEventListener('toggle', scheduleRender);
     $('chk-command').addEventListener('change', updateScanScope);
     $('chk-scope').addEventListener('change', updateScanScope);
     $('chk-arg').addEventListener('input', () => {

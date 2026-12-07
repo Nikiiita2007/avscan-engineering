@@ -41,7 +41,7 @@
 <label id='chk-scope-label' hidden>Область проверки <select id='chk-scope'>
 <option value='selected'>Выбранные пути</option><option value='all'>Все разрешённые папки</option>
 </select></label>
-<label id='chk-paths-label' class='wide'>Пути, по одному в строке <textarea id='chk-paths' rows='4' spellcheck='false'></textarea></label>
+<label id='chk-paths-label' class='wide'><span id='chk-paths-caption'>Пути, по одному в строке</span> <textarea id='chk-paths' rows='4' spellcheck='false'></textarea></label>
 <p id='chk-roots' class='hint' hidden></p>
 <div class='row'>
 <button id='chk-run' type='submit'>Запустить проверку</button>
@@ -49,6 +49,12 @@
 <span id='chk-wait'></span>
 </div>
 </form>
+<p id='chk-progress' role='status'></p>
+<button id='chk-stop-scan' type='button' hidden>Остановить проверку</button>
+<details id='chk-result-details' hidden>
+<summary>Результат команды</summary>
+<pre id='chk-result'></pre>
+</details>
 </section>
 
 <section aria-labelledby='find-title'>

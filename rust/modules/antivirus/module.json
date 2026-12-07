@@ -5,7 +5,7 @@
   "api_version": 1,
   "description": "Signature scanner over avscan_capi: scans files and folders inside command_roots, also in the background (scan.full).",
   "entry": { "exe": "avscan-module.exe" },
-  "capabilities": ["scan.file", "scan.full", "scan.stop"],
+  "capabilities": ["scan.file", "scan.full", "scan.status", "scan.stop"],
   "permissions": ["fs.read"],
   "events": {
     "publishes": ["antivirus.scan", "antivirus.scan_report", "antivirus.threat", "antivirus.log", "antivirus.progress", "antivirus.scan_done"]
