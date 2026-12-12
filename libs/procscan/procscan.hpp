@@ -16,6 +16,7 @@ struct Entry {
     std::string command;   // autorun command line as stored
     unsigned long pid = 0;
     bool exists = true;    // the file at path exists
+    long long created = 0; // Windows creation time, zero when unavailable
 };
 
 struct Finding {

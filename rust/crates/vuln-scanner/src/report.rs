@@ -21,6 +21,15 @@ pub enum Kind {
     Dockerfile,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DependencyDetails {
+    pub ecosystem: &'static str,
+    pub package: String,
+    pub installed_version: String,
+    pub advisory_id: String,
+    pub fixed_version: Option<String>,
+}
+
 /// One problem found in a file. `evidence` never holds a full secret.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Finding {
@@ -32,6 +41,8 @@ pub struct Finding {
     pub message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub evidence: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dependency: Option<DependencyDetails>,
 }
 
 impl Finding {
@@ -51,6 +62,7 @@ impl Finding {
             line,
             message: message.to_string(),
             evidence: None,
+            dependency: None,
         }
     }
 
@@ -77,9 +89,50 @@ pub struct Report {
     pub truncated: bool,
     pub summary: Summary,
     pub findings: Vec<Finding>,
+    pub visited_entries: usize,
+    pub locked_dependencies: usize,
+    pub rejected_lockfiles: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stop_reason: Option<&'static str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub advisory_databases: Vec<crate::osv::DatabaseStatus>,
 }
 
 impl Report {
+    /// Keeps the report bounded while counting all findings encountered.
+    pub fn record(&mut self, finding: Finding, limit: usize) {
+        match finding.severity {
+            Severity::Critical => self.summary.critical += 1,
+            Severity::High => self.summary.high += 1,
+            Severity::Medium => self.summary.medium += 1,
+            Severity::Low => self.summary.low += 1,
+        }
+        if self.findings.len() < limit {
+            self.findings.push(finding);
+            return;
+        }
+        self.truncated = true;
+        if let Some((index, old)) = self
+            .findings
+            .iter()
+            .enumerate()
+            .min_by_key(|(_, value)| value.severity)
+        {
+            if old.severity < finding.severity {
+                self.findings[index] = finding;
+            }
+        }
+    }
+
+    pub fn sort_retained(&mut self) {
+        self.findings.sort_by(|a, b| {
+            b.severity
+                .cmp(&a.severity)
+                .then_with(|| a.file.cmp(&b.file))
+                .then(a.line.cmp(&b.line))
+        });
+    }
+
     /// Sorts findings (most serious first), fills the summary and cuts the
     /// list to `max_findings` entries.
     pub fn finish(&mut self, max_findings: usize) {

@@ -94,6 +94,15 @@ fn main() -> ExitCode {
     match args.first().map(String::as_str) {
         Some("analyze") => cli_analyze(&args[1..]),
         Some("listen") => cli_listen(&args[1..]),
+        Some("--offline-module") => {
+            match module::run_offline(std::io::stdin().lock(), Box::new(std::io::stdout())) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(error) => {
+                    eprintln!("net-analyzer: {error}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         Some(_) => {
             eprintln!("{USAGE}");
             ExitCode::from(2)

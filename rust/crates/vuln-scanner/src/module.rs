@@ -22,6 +22,8 @@
 
 use std::io::{Read, Write};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use avscan_module_kit::{check_paths, paths_from, Workers};
 use avscan_protocol::{FrameReader, Message, ProtocolError};
@@ -33,7 +35,13 @@ use crate::scan::{scan_paths, ScanOptions};
 pub const MODULE_ID: &str = "vuln_scanner";
 pub const SCAN_TOPIC: &str = "vuln_scanner.scan";
 pub const REPORT_TOPIC: &str = "vuln_scanner.report";
-pub const CAPABILITIES: [&str; 2] = ["vuln.scan_files", "report.mask_sensitive"];
+pub const CAPABILITIES: [&str; 4] = [
+    "vuln.scan_files",
+    "vuln.prepare_osv",
+    "vuln.osv_status",
+    "report.mask_sensitive",
+];
+const OSV_PROGRESS: &str = "vuln_scanner.osv_progress";
 const SCAN_COMMAND: &str = "vuln.scan_files";
 const HOST_API: i64 = 1;
 /// How many scans may run at the same time.
@@ -88,14 +96,19 @@ impl ModuleConfig {
     pub fn from_value(config: &Value) -> Self {
         let mut options = ScanOptions::default();
         if let Some(n) = config.get("max_depth").and_then(Value::as_u64) {
-            options.max_depth = n as usize;
+            options.max_depth = n.min(32) as usize;
         }
         if let Some(kb) = config.get("max_file_kb").and_then(Value::as_u64) {
-            options.max_file_bytes = kb.saturating_mul(1024);
+            options.max_file_bytes = kb.min(8192).saturating_mul(1024);
         }
         if let Some(n) = config.get("max_findings").and_then(Value::as_u64) {
-            options.max_findings = n as usize;
+            options.max_findings = n.min(500) as usize;
         }
+        options.osv_index_directory = config
+            .get("state_dir")
+            .and_then(Value::as_str)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute());
         let paths = paths_from(config.get("paths"));
         let command_roots = command_roots_from(config.get("command_roots"), &paths);
         Self {
@@ -139,7 +152,11 @@ fn report_event(report: &crate::report::Report) -> Result<Message, ModuleError> 
     ))
 }
 
-fn publish_scan(out: &Out, paths: &[PathBuf], options: &ScanOptions) -> Result<(), ModuleError> {
+fn publish_scan(
+    out: &Out,
+    paths: &[PathBuf],
+    options: &ScanOptions,
+) -> Result<crate::report::Report, ModuleError> {
     let mut report = scan_paths(paths, options);
     let event = report_event(&report)?;
     match out.send(&event) {
@@ -147,10 +164,11 @@ fn publish_scan(out: &Out, paths: &[PathBuf], options: &ScanOptions) -> Result<(
             report.findings.clear();
             report.truncated = true;
             let event = report_event(&report)?;
-            out.send(&event)
+            out.send(&event)?;
         }
-        other => other,
+        other => other?,
     }
+    Ok(report)
 }
 
 fn result_message(id: Option<&str>, ok: bool, error: Option<&str>) -> Message {
@@ -186,11 +204,22 @@ fn spawn_scan(
     workers.spawn(move || {
         let outcome = publish_scan(&out, &paths, &options);
         if let Answer::Command(id) = answer {
-            let result = match outcome {
-                Ok(()) => result_message(id.as_deref(), true, None),
-                Err(e) => result_message(id.as_deref(), false, Some(e.to_string().as_str())),
-            };
-            let _ = out.send(&result);
+            let mut result = result_message(id.as_deref(), true, None);
+            match outcome.and_then(|report| Ok(serde_json::to_value(report)?)) {
+                Ok(data) => {
+                    result.payload.insert("data".into(), data);
+                }
+                Err(error) => {
+                    result = result_message(id.as_deref(), false, Some(&error.to_string()));
+                }
+            }
+            if let Err(ModuleError::Protocol(ProtocolError::FrameTooLarge)) = out.send(&result) {
+                if let Some(data) = result.payload.get_mut("data") {
+                    data["findings"] = json!([]);
+                    data["truncated"] = json!(true);
+                    let _ = out.send(&result);
+                }
+            }
         }
     });
     true
@@ -228,6 +257,104 @@ fn handle_event(
     Ok(())
 }
 
+#[derive(Default)]
+struct OsvPreparation {
+    canceled: AtomicBool,
+    status: Mutex<Value>,
+}
+
+impl OsvPreparation {
+    fn status(&self) -> Value {
+        self.status.lock().map_or_else(
+            |_| json!({"state": "error", "message": "OSV status unavailable"}),
+            |status| {
+                if status.is_null() {
+                    json!({"state": "idle"})
+                } else {
+                    status.clone()
+                }
+            },
+        )
+    }
+
+    fn set(&self, out: &Out, status: Value) {
+        if let Ok(mut entry) = self.status.lock() {
+            *entry = status.clone();
+        }
+        let _ = out.send(&reply(
+            "event",
+            json!({"topic": OSV_PROGRESS, "data": status}),
+        ));
+    }
+}
+
+fn with_data(request: &Message, data: Value) -> Message {
+    let mut result = command_result(request, true, None);
+    result.payload.insert("data".to_string(), data);
+    result
+}
+
+fn start_preparation(
+    request: &Message,
+    out: &Out,
+    config: &ModuleConfig,
+    workers: &mut Workers,
+    preparation: &Arc<OsvPreparation>,
+) -> Result<(), ModuleError> {
+    let Some(directory) = config.options.osv_index_directory.clone() else {
+        return out.send(&command_result(
+            request,
+            false,
+            Some("OSV index state directory not configured"),
+        ));
+    };
+    let cache = request
+        .payload
+        .get("args")
+        .and_then(|args| args["osv_directory"].as_str())
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute());
+    let Some(cache) = cache else {
+        return out.send(&command_result(
+            request,
+            false,
+            Some("choose the OSV database directory first"),
+        ));
+    };
+    if preparation.status()["state"] == "running" || !workers.try_acquire() {
+        return out.send(&command_result(
+            request,
+            false,
+            Some("OSV preparation or scanning already in progress"),
+        ));
+    }
+    let status = json!({"state": "running", "directory": cache});
+    preparation.set(out, status.clone());
+    let response = out.send(&with_data(request, status));
+    let out = out.clone();
+    let preparation = Arc::clone(preparation);
+    workers.spawn(move || {
+        let result = crate::osv_index::prepare(
+            &directory,
+            &cache,
+            &preparation.canceled,
+            |ecosystem, checked, total| {
+                preparation.set(
+                    &out,
+                    json!({"state":"running","directory":cache,
+                "ecosystem":ecosystem,"checked":checked,"total":total}),
+                );
+            },
+        );
+        let status = match result {
+            Ok(archives) => json!({"state":"prepared","directory":cache,"archives":archives}),
+            Err(error) => json!({"state":"error","directory":cache,"message":error.to_string()}),
+        };
+        preparation.set(&out, status);
+    });
+    response
+}
+
 /// Answers one `command`. Unknown commands and bad arguments are answered at
 /// once with `ok: false`; a valid `vuln.scan_files` is answered by its worker
 /// thread when the scan is done. Neither ends the session.
@@ -236,12 +363,19 @@ fn handle_command(
     out: &Out,
     config: &ModuleConfig,
     workers: &mut Workers,
+    preparation: &Arc<OsvPreparation>,
 ) -> Result<(), ModuleError> {
     let name = request
         .payload
         .get("name")
         .and_then(Value::as_str)
         .unwrap_or("");
+    if name == "vuln.osv_status" {
+        return out.send(&with_data(request, preparation.status()));
+    }
+    if name == "vuln.prepare_osv" {
+        return start_preparation(request, out, config, workers, preparation);
+    }
     if name != SCAN_COMMAND {
         let text = format!("unsupported command '{name}'");
         return out.send(&command_result(request, false, Some(text.as_str())));
@@ -258,8 +392,20 @@ fn handle_command(
             return out.send(&command_result(request, false, Some(text.as_str())));
         }
     };
+    let mut options = config.options.clone();
+    if let Some(directory) = args.and_then(|a| a.get("osv_directory")) {
+        let selected = directory.as_str().map(PathBuf::from);
+        let Some(selected) = selected.filter(|path| path.is_absolute()) else {
+            return out.send(&command_result(
+                request,
+                false,
+                Some("invalid OSV database directory"),
+            ));
+        };
+        options.osv_directory = Some(selected);
+    }
     let answer = Answer::Command(request.id.clone());
-    if !spawn_scan(workers, out, &config.options, paths, answer) {
+    if !spawn_scan(workers, out, &options, paths, answer) {
         let text = "too many scans are running";
         return out.send(&command_result(request, false, Some(text)));
     }
@@ -273,6 +419,7 @@ fn serve<R: Read>(
     out: &Out,
     config: &ModuleConfig,
     workers: &mut Workers,
+    preparation: &Arc<OsvPreparation>,
 ) -> Result<bool, ModuleError> {
     while let Some(msg) = recv(input, frames)? {
         match msg.msg_type.as_str() {
@@ -283,7 +430,7 @@ fn serve<R: Read>(
             }
             "stop" => return Ok(true),
             "event" => handle_event(&msg, out, config, workers)?,
-            "command" => handle_command(&msg, out, config, workers)?,
+            "command" => handle_command(&msg, out, config, workers, preparation)?,
             _ => {}
         }
     }
@@ -327,7 +474,16 @@ pub fn run<R: Read, W: Write + Send + 'static>(mut input: R, output: W) -> Resul
         let paths = config.paths.clone();
         spawn_scan(&mut workers, &out, &config.options, paths, Answer::Silent);
     }
-    let stopped = serve(&mut input, &mut frames, &out, &config, &mut workers);
+    let preparation = Arc::new(OsvPreparation::default());
+    let stopped = serve(
+        &mut input,
+        &mut frames,
+        &out,
+        &config,
+        &mut workers,
+        &preparation,
+    );
+    preparation.canceled.store(true, Ordering::Relaxed);
     workers.join_all();
     if stopped? {
         out.send(&reply("stopped", json!({})))?;

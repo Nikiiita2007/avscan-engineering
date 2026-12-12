@@ -243,7 +243,7 @@ ScanResult Scanner::scanSource(Source& src, const std::string& name, std::uint64
     r.sha256 = sha.hexdigest();
     r.fuzzy = fz.digest();
     r.entropy = entropyOf(hist, pos);
-    if (pos != size) { r.status = Status::Error; r.message = "прочитано " + std::to_string(pos) + " из " + std::to_string(size) + " байт"; return r; }
+    if (pos != size) { r.status = Status::Error; r.coverageReason = "short_read"; r.message = "прочитано " + std::to_string(pos) + " из " + std::to_string(size) + " байт"; return r; }
 
     // --- сигнатуры ---
     for (std::size_t i = 0; i < sigs.size(); ++i) {
@@ -287,6 +287,7 @@ ScanResult Scanner::scanSource(Source& src, const std::string& name, std::uint64
     if (isArchive(r.type)) {
         if (depth >= cfg_.limits.maxDepth) {
             r.partial = true;
+            r.coverageReason = "archive_limit";
             r.notes.push_back("превышена глубина вложенности архивов (" + std::to_string(cfg_.limits.maxDepth) + ")");
             addInd(r, "ARCHIVE_LIMIT", "Превышен лимит распаковки", 40, 40, true, "Глубина вложенности больше лимита — типичный приём zip-бомб.");
         } else {
@@ -311,7 +312,12 @@ void Scanner::finalize(ScanResult& r) {
     Status st = Status::Clean;
     if (malware || score >= cfg_.infectedThreshold) st = Status::Infected;
     else if (score >= cfg_.suspiciousThreshold) st = Status::Suspicious;
-    for (auto& c : r.children) st = worst(st, c.status);
+    for (const auto& c : r.children) {
+        st = worst(st, c.status);
+        if (!c.coverageReason.empty() && (r.coverageReason.empty() || c.coverageReason == "archive_limit"))
+            r.coverageReason = c.coverageReason;
+        r.partial |= c.partial || c.status == Status::Skipped || c.status == Status::Error;
+    }
     if (r.partial) st = worst(st, Status::Skipped);
     r.status = st;
 }
@@ -319,23 +325,24 @@ void Scanner::finalize(ScanResult& r) {
 ScanResult Scanner::scanMemory(std::span<const std::uint8_t> data, const std::string& name, int depth, Budget& b) {
     MemSource ms(data);
     try { return scanSource(ms, name, data.size(), depth, b, nullptr, data); }
-    catch (const std::exception& e) { ScanResult r; r.path = name; r.status = Status::Error; r.message = e.what(); return r; }
+    catch (const std::exception& e) { ScanResult r; r.path = name; r.status = Status::Error; r.coverageReason = "read_failed"; r.message = e.what(); return r; }
 }
 
 ScanResult Scanner::scanPath(const std::string& path) {
     ScanResult r; r.path = path;
     std::error_code ec;
     auto st = fs::symlink_status(pathFromUtf8(path), ec);
-    if (ec || !fs::exists(st)) { r.status = Status::Error; r.message = "файл не найден или недоступен: " + ec.message(); return r; }
-    if (fs::is_symlink(st)) { r.status = Status::Skipped; r.message = "символическая ссылка пропущена"; return r; }
-    if (!fs::is_regular_file(st)) { r.status = Status::Skipped; r.message = "не обычный файл"; return r; }
+    if (ec || !fs::exists(st)) { r.status = Status::Error; r.coverageReason = ec == std::errc::permission_denied ? "access_denied" : "not_found"; r.message = "файл не найден или недоступен: " + ec.message(); return r; }
+    if (fs::is_symlink(st)) { r.status = Status::Skipped; r.coverageReason = "unsupported_object"; r.message = "символическая ссылка пропущена"; return r; }
+    if (!fs::is_regular_file(st)) { r.status = Status::Skipped; r.coverageReason = "unsupported_object"; r.message = "не обычный файл"; return r; }
     auto size = fs::file_size(pathFromUtf8(path), ec);
-    if (ec) { r.status = Status::Error; r.message = "не удалось определить размер: " + ec.message(); return r; }
+    if (ec) { r.status = Status::Error; r.coverageReason = ec == std::errc::permission_denied ? "access_denied" : "read_failed"; r.message = "не удалось определить размер: " + ec.message(); return r; }
     r.size = size;
-    if (size > cfg_.limits.maxFileSize) { r.status = Status::Skipped; r.message = "файл больше лимита " + std::to_string(cfg_.limits.maxFileSize >> 20) + " МиБ"; return r; }
+    if (size > cfg_.limits.maxFileSize) { r.status = Status::Skipped; r.coverageReason = "file_size_limit"; r.message = "файл больше лимита " + std::to_string(cfg_.limits.maxFileSize >> 20) + " МиБ"; return r; }
     long long mtime = 0;
     auto lw = fs::last_write_time(pathFromUtf8(path), ec);
-    if (!ec) mtime = std::chrono::duration_cast<std::chrono::nanoseconds>(lw.time_since_epoch()).count();
+    const bool haveWriteTime = !ec;
+    if (haveWriteTime) mtime = std::chrono::duration_cast<std::chrono::nanoseconds>(lw.time_since_epoch()).count();
     std::string key = Cache::key(pathUtf8(fs::absolute(pathFromUtf8(path))), size, mtime, db_.version);
     if (cache_) { ScanResult c; c.path = path; c.size = size; if (cache_->get(key, c)) return c; }
 
@@ -344,8 +351,18 @@ ScanResult Scanner::scanPath(const std::string& path) {
         Budget b; b.rootSize = std::max<std::uint64_t>(size, 1);
         r = scanSource(fsrc, path, size, 0, b, &path, {});
     } catch (const std::exception& e) {
-        r = ScanResult{}; r.path = path; r.size = size; r.status = Status::Error; r.message = e.what();
+        r = ScanResult{}; r.path = path; r.size = size; r.status = Status::Error; r.coverageReason = "read_failed"; r.message = e.what();
         return r; // ошибки не кэшируем и никогда не считаем «чистыми»
+    }
+    const auto sizeAfter = fs::file_size(pathFromUtf8(path), ec);
+    const bool sizeChanged = !ec && sizeAfter != size;
+    const auto timeAfter = fs::last_write_time(pathFromUtf8(path), ec);
+    if (sizeChanged || (!ec && haveWriteTime && timeAfter != lw)
+        || ec == std::errc::no_such_file_or_directory) {
+        r.partial = true;
+        r.coverageReason = "file_changed";
+        r.status = worst(r.status, Status::Skipped);
+        r.notes.push_back("файл изменился или исчез во время проверки");
     }
     if (cache_ && !r.partial && (r.status == Status::Clean || r.status == Status::Suspicious || r.status == Status::Infected))
         cache_->put(key, r);

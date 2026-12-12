@@ -31,6 +31,7 @@ struct Ctx {
     void limitHit(const std::string& why) {
         if (!aborted) {
             parent.partial = true;
+            parent.coverageReason = "archive_limit";
             parent.notes.push_back("лимит распаковки: " + why);
             parent.indicators.push_back({"ARCHIVE_LIMIT", "Превышен лимит распаковки", 40, 40, true,
                                          why + " — признак zip-бомбы или умышленно «тяжёлого» архива."});
@@ -39,6 +40,8 @@ struct Ctx {
     }
     void partialNote(const std::string& why, int pts = 0, const std::string& id = "") {
         parent.partial = true;
+        if (parent.coverageReason.empty())
+            parent.coverageReason = id == "ARCHIVE_ENCRYPTED" ? "archive_encrypted" : "archive_incomplete";
         parent.notes.push_back(why);
         if (pts) parent.indicators.push_back({id, why, pts, pts, true, why});
     }

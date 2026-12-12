@@ -16,7 +16,7 @@ pub const RED: Color32 = Color32::from_rgb(255, 137, 147);
 pub fn apply(ctx: &egui::Context) {
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
-        style.spacing.item_spacing = egui::vec2(12.0, 10.0);
+        style.spacing.item_spacing = egui::vec2(12.0, 8.0);
         style.spacing.button_padding = egui::vec2(12.0, 6.0);
         style
             .text_styles
@@ -52,7 +52,7 @@ pub fn card() -> egui::Frame {
         .fill(PANEL)
         .stroke(Stroke::new(1.0, BORDER))
         .corner_radius(10)
-        .inner_margin(16)
+        .inner_margin(14)
 }
 
 pub fn primary(label: &str) -> egui::Button<'_> {

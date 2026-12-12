@@ -9,10 +9,11 @@
   "capabilities": [
     "backup.catalog",
     "backup.verify",
-    "backup.restore_sample",
+    "backup.restore_sample", "backup.test_background",
     "backup.catalog_background",
     "backup.verify_background",
     "backup.status",
+    "backup.resume",
     "backup.cancel"
   ],
   "permissions": [

@@ -63,6 +63,7 @@ struct ScanResult {
     std::string path;
     Status status = Status::Clean;
     std::string message;
+    std::string coverageReason;
     std::uint64_t size = 0;
     FileType type = FileType::Unknown;
     std::string sha256, fuzzy;

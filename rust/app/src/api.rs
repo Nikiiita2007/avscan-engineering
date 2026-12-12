@@ -27,6 +27,7 @@ pub struct Api {
 
 fn agent_with(seconds: u64) -> Agent {
     let config = Agent::config_builder()
+        .proxy(None)
         .timeout_global(Some(Duration::from_secs(seconds)))
         .build();
     config.into()

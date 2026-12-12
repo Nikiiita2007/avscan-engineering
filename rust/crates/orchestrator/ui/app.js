@@ -349,6 +349,9 @@
     if (currentScan && currentScan.id === report.id && currentScan.state !== 'running' && report.state === 'running') return;
     currentScan = report;
     const label = { running: 'Проверка идёт', finished: 'Проверка завершена', stopped: 'Проверка остановлена', failed: 'Сбой проверки' };
+    if (report.state === 'finished' && report.scanned === 0 && !report.partial) {
+      label.finished = 'Нет файлов для проверки';
+    }
     const counts = 'Проверено ' + report.scanned + ', находок ' + report.flagged + ', пропущено ' + report.skipped + ', ошибок ' + report.errors;
     setText('chk-progress', (label[report.state] || report.state) + '. ' + counts + (report.partial ? '. Результат частичный.' : '.'));
     $('chk-stop-scan').hidden = report.state !== 'running';

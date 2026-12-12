@@ -71,7 +71,6 @@ struct Cursor {
 struct Record {
     record_id: u64,
     event_id: u16,
-    level: u8,
     provider: String,
     timestamp_unix_ms: u64,
     #[cfg(any(windows, test))]
@@ -95,11 +94,12 @@ struct Batch {
     gap: Option<&'static str>,
     initial: bool,
     next: Option<Cursor>,
+    newest: Option<Cursor>,
 }
 
 pub fn channels(config: &Value) -> Result<Vec<String>> {
     let Some(value) = config.get("channels") else {
-        return Ok(CHANNELS[..2].iter().map(|name| name.to_string()).collect());
+        return Ok(CHANNELS.iter().map(|name| name.to_string()).collect());
     };
     let list = value
         .as_array()
@@ -152,12 +152,16 @@ fn collect_with(
     let mut cursors: BTreeMap<String, Cursor> = state.read("checkpoints.json")?.unwrap_or_default();
     let pending = outbox(state, acks)?;
     let mut pending_count = pending.len();
+    let mut pending_channels = BTreeMap::<String, usize>::new();
 
     // Replay before fetching fresh records. Cursor writes precede publishing, so a failed
     // write or process exit cannot make an unacknowledged page disappear.
     for id in pending {
         budget.check()?;
         if let Some(page) = state.read::<Value>(&outbox_file(&id))? {
+            if let Some(channel) = page["channel"].as_str() {
+                *pending_channels.entry(channel.to_string()).or_default() += 1;
+            }
             publish(page)?;
         }
     }
@@ -168,10 +172,12 @@ fn collect_with(
     let mut backlog = false;
     for channel in channels {
         let mut channel_records = 0;
+        let mut newest = None;
         let mut more = false;
         let mut gap = None;
         let mut initial = false;
         let mut error = None;
+        let mut access_denied = false;
         for _ in 0..MAX_PAGES_PER_CHANNEL {
             if pending_count == OUTBOX_LIMIT {
                 more = true;
@@ -184,10 +190,14 @@ fn collect_with(
             let batch = match read(channel, cursors.get(channel).copied(), &budget) {
                 Ok(batch) => batch,
                 Err(failure) => {
+                    access_denied = failure
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|error| error.kind() == std::io::ErrorKind::PermissionDenied);
                     error = Some(failure.to_string());
                     break;
                 }
             };
+            newest = batch.newest;
             let count = batch.records.len();
             more = batch.more;
             gap = gap.or(batch.gap);
@@ -200,6 +210,7 @@ fn collect_with(
                 });
                 state.write(&outbox_file(&id), &page, false)?;
                 pending_count += 1;
+                *pending_channels.entry(channel.clone()).or_default() += 1;
                 Some(page)
             } else {
                 None
@@ -221,9 +232,23 @@ fn collect_with(
         emitted += channel_records;
         partial |= gap.is_some() || error.is_some();
         backlog |= more;
+        let lag = newest
+            .zip(cursors.get(channel))
+            .and_then(|(latest, checkpoint)| {
+                (latest.id >= checkpoint.id && latest.ticks >= checkpoint.ticks).then(|| {
+                    (
+                        latest.id - checkpoint.id,
+                        (latest.ticks - checkpoint.ticks) / 10_000,
+                    )
+                })
+            });
         let mut summary = json!({
             "channel": channel, "records": channel_records, "more": more,
             "gap": gap, "initial_tail": initial,
+            "access_denied": access_denied,
+            "pending_batches": pending_channels.get(channel).copied().unwrap_or_default(),
+            "unread_record_span": lag.map(|(span, _)| span),
+            "read_lag_ms": lag.map(|(_, ms)| ms),
         });
         if let Some(error) = error {
             summary["error"] = json!(error);
@@ -253,6 +278,7 @@ fn read_batch(
         records.reverse();
         return Ok(Batch {
             next: records.last().map(Record::cursor),
+            newest: records.last().map(Record::cursor),
             records,
             more: false,
             gap: None,
@@ -263,6 +289,7 @@ fn read_batch(
         return Ok(Batch {
             records: vec![],
             next: None,
+            newest: None,
             more: false,
             gap: None,
             initial: false,
@@ -311,6 +338,7 @@ fn read_batch(
     Ok(Batch {
         records,
         next,
+        newest: Some(latest.cursor()),
         more,
         gap,
         initial: false,
@@ -331,8 +359,11 @@ fn read_channel(channel: &str, previous: Option<Cursor>, budget: &Budget<'_>) ->
         }
     }
     fn checked_handle(raw: EVT_HANDLE) -> Result<Handle> {
-        ensure!(raw != 0, "{}", io::Error::last_os_error());
-        Ok(Handle(raw))
+        if raw == 0 {
+            Err(io::Error::last_os_error().into())
+        } else {
+            Ok(Handle(raw))
+        }
     }
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain([0]).collect()
@@ -342,7 +373,7 @@ fn read_channel(channel: &str, previous: Option<Cursor>, budget: &Budget<'_>) ->
         const WINDOWS_UNIX_EPOCH: u64 = 116_444_736_000_000_000;
         let mut used = 0;
         let mut count = 0;
-        // The null-buffer call reports the space required for system properties.
+        // The null-buffer call reports the space required for the selected fields.
         if unsafe {
             EvtRender(
                 context.0,
@@ -384,17 +415,15 @@ fn read_channel(channel: &str, previous: Option<Cursor>, budget: &Budget<'_>) ->
             return Err(io::Error::last_os_error().into());
         }
         ensure!(
-            count == EvtSystemPropertyIdEND as u32
+            count == 4
                 && count as usize <= buffer.len()
                 && used as usize >= count as usize * mem::size_of::<EVT_VARIANT>()
                 && used <= capacity,
             "unexpected system property layout"
         );
-        let record = &buffer[EvtSystemEventRecordId as usize];
-        let time = &buffer[EvtSystemTimeCreated as usize];
-        let event_id = &buffer[EvtSystemEventID as usize];
-        let level = &buffer[EvtSystemLevel as usize];
-        let provider = &buffer[EvtSystemProviderName as usize];
+        let [record, time, event_id, provider] = &buffer[..4] else {
+            unreachable!("the selected render context has four fields");
+        };
         ensure!(
             record.Type == EvtVarTypeUInt64 as u32
                 && time.Type == EvtVarTypeFileTime as u32
@@ -408,11 +437,6 @@ fn read_channel(channel: &str, previous: Option<Cursor>, budget: &Budget<'_>) ->
                 time.Anonymous.FileTimeVal,
                 event_id.Anonymous.UInt16Val,
             )
-        };
-        let rank = if level.Type == EvtVarTypeByte as u32 {
-            unsafe { level.Anonymous.ByteVal }
-        } else {
-            0
         };
         let source = if provider.Type == EvtVarTypeString as u32 {
             // Windows supplies an in-buffer UTF-16 pointer. Bound the view before dereferencing.
@@ -440,7 +464,6 @@ fn read_channel(channel: &str, previous: Option<Cursor>, budget: &Budget<'_>) ->
         Ok(Record {
             record_id: id,
             event_id: code,
-            level: rank,
             provider: source,
             timestamp_unix_ms: ticks.saturating_sub(WINDOWS_UNIX_EPOCH) / 10_000,
             clock: ticks,
@@ -449,8 +472,21 @@ fn read_channel(channel: &str, previous: Option<Cursor>, budget: &Budget<'_>) ->
 
     // Only the three fixed local channel names are admitted by configuration.
     let channel = wide(channel);
-    let context =
-        checked_handle(unsafe { EvtCreateRenderContext(0, ptr::null(), EvtRenderContextSystem) })?;
+    let paths = [
+        "Event/System/EventRecordID",
+        "Event/System/TimeCreated/@SystemTime",
+        "Event/System/EventID",
+        "Event/System/Provider/@Name",
+    ]
+    .map(wide);
+    let pointers = paths.each_ref().map(|path| path.as_ptr());
+    let context = checked_handle(unsafe {
+        EvtCreateRenderContext(
+            pointers.len() as u32,
+            pointers.as_ptr(),
+            EvtRenderContextValues,
+        )
+    })?;
     read_batch(previous, |filter, reverse, limit| {
         budget.check()?;
         let filter = wide(filter);
@@ -533,7 +569,6 @@ mod tests {
             .map(|id| Record {
                 record_id: id,
                 event_id: 1,
-                level: 4,
                 provider: "test".into(),
                 timestamp_unix_ms: id,
                 clock: id + generation,

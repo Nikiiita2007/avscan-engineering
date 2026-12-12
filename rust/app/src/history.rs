@@ -13,6 +13,9 @@ pub struct HistoryEntry {
     pub path_count: u64,
     pub paths: Vec<String>,
     pub snapshot: ScanSnapshot,
+    pub retry_count: u64,
+    pub retry_available: bool,
+    pub retry_paths_incomplete: bool,
 }
 
 impl HistoryEntry {
@@ -32,6 +35,9 @@ impl HistoryEntry {
                 .map(str::to_string)
                 .collect(),
             snapshot: ScanSnapshot::from_data(value)?,
+            retry_count: value["retry_count"].as_u64().unwrap_or_default(),
+            retry_available: value["retry_available"].as_bool().unwrap_or_default(),
+            retry_paths_incomplete: value["retry_paths_incomplete"].as_bool().unwrap_or(false),
         })
     }
 }

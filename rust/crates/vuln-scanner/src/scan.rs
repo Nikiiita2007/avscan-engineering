@@ -1,7 +1,10 @@
 //! File discovery and dispatch: walks paths and runs the right checks per file.
 
-use std::fs;
+use crate::osv::{Ecosystem, Lockfiles};
+use std::fs::{self, File};
+use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use crate::report::Report;
 use crate::{dockerfile, manifests, secrets};
@@ -12,6 +15,11 @@ pub struct ScanOptions {
     pub max_depth: usize,
     pub max_file_bytes: u64,
     pub max_findings: usize,
+    pub max_files: usize,
+    pub max_entries: usize,
+    pub max_seconds: u64,
+    pub osv_directory: Option<PathBuf>,
+    pub osv_index_directory: Option<PathBuf>,
 }
 
 impl Default for ScanOptions {
@@ -20,6 +28,11 @@ impl Default for ScanOptions {
             max_depth: 8,
             max_file_bytes: 1024 * 1024,
             max_findings: 500,
+            max_files: 10_000,
+            max_entries: 50_000,
+            max_seconds: 20,
+            osv_directory: None,
+            osv_index_directory: None,
         }
     }
 }
@@ -28,6 +41,7 @@ enum FileKind {
     Dockerfile,
     PackageJson,
     Requirements,
+    Lockfile(Ecosystem),
     Config,
 }
 
@@ -35,6 +49,12 @@ fn classify(name: &str) -> Option<FileKind> {
     let lower = name.to_ascii_lowercase();
     if lower == "dockerfile" || lower.starts_with("dockerfile.") || lower.ends_with(".dockerfile") {
         return Some(FileKind::Dockerfile);
+    }
+    if lower == "cargo.lock" {
+        return Some(FileKind::Lockfile(Ecosystem::Cargo));
+    }
+    if lower == "package-lock.json" {
+        return Some(FileKind::Lockfile(Ecosystem::Npm));
     }
     if lower == "package.json" {
         return Some(FileKind::PackageJson);
@@ -59,73 +79,171 @@ fn is_skipped_dir_name(name: &str) -> bool {
     name == ".venv" || name == "venv" || name == "__pycache__"
 }
 
-fn scan_file(path: &Path, size: u64, options: &ScanOptions, report: &mut Report) {
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-    let Some(kind) = classify(name) else {
-        return;
-    };
-    if size > options.max_file_bytes {
-        report.skipped_files += 1;
-        return;
-    }
-    let Ok(bytes) = fs::read(path) else {
-        report.skipped_files += 1;
-        return;
-    };
-    let text = String::from_utf8_lossy(&bytes);
-    let shown = path.display().to_string();
-    report.scanned_files += 1;
-    let mut findings = match kind {
-        FileKind::Dockerfile => dockerfile::analyze(&text, &shown),
-        FileKind::PackageJson => manifests::analyze_package_json(&text, &shown),
-        FileKind::Requirements => manifests::analyze_requirements(&text, &shown),
-        FileKind::Config => Vec::new(),
-    };
-    findings.extend(secrets::scan_text(&text, &shown));
-    report.findings.extend(findings);
+struct Walk<'a> {
+    options: &'a ScanOptions,
+    deadline: Instant,
+    report: Report,
+    lockfiles: Lockfiles,
 }
 
-fn visit(path: &Path, depth: usize, options: &ScanOptions, report: &mut Report) {
-    let Ok(meta) = fs::symlink_metadata(path) else {
-        report.skipped_files += 1;
-        return;
-    };
-    if meta.file_type().is_symlink() {
-        report.skipped_files += 1;
-        return;
+impl Walk<'_> {
+    fn stop(&mut self, reason: &'static str) {
+        self.report.truncated = true;
+        self.report.stop_reason.get_or_insert(reason);
     }
-    if !meta.is_dir() {
-        scan_file(path, meta.len(), options, report);
-        return;
-    }
-    if depth >= options.max_depth {
-        return;
-    }
-    let Ok(entries) = fs::read_dir(path) else {
-        report.skipped_files += 1;
-        return;
-    };
-    let mut children: Vec<PathBuf> = entries.filter_map(Result::ok).map(|e| e.path()).collect();
-    children.sort();
-    for child in children {
-        let name = child.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if child.is_dir() && is_skipped_dir_name(name) {
-            continue;
+
+    fn has_time(&mut self) -> bool {
+        if Instant::now() >= self.deadline {
+            self.stop("time_budget");
         }
-        visit(&child, depth + 1, options, report);
+        self.report.stop_reason.is_none()
+    }
+
+    fn scan_file(&mut self, path: &Path) {
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        let Some(kind) = classify(name) else { return };
+        if self.report.scanned_files >= self.options.max_files {
+            self.stop("file_budget");
+            return;
+        }
+        let limit = if matches!(kind, FileKind::Lockfile(_)) {
+            8 * 1024 * 1024
+        } else {
+            self.options.max_file_bytes
+        };
+        let mut bytes = Vec::new();
+        if File::open(path)
+            .and_then(|file| file.take(limit.saturating_add(1)).read_to_end(&mut bytes))
+            .is_err()
+            || bytes.len() as u64 > limit
+        {
+            self.report.skipped_files += 1;
+            return;
+        }
+        let text = String::from_utf8_lossy(&bytes);
+        let shown = path.display().to_string();
+        self.report.scanned_files += 1;
+        let findings = match kind {
+            FileKind::Dockerfile => dockerfile::analyze(&text, &shown),
+            FileKind::PackageJson => manifests::analyze_package_json(&text, &shown),
+            FileKind::Requirements => manifests::analyze_requirements(&text, &shown),
+            FileKind::Lockfile(ecosystem) => {
+                match self.lockfiles.read(ecosystem, &text, &shown) {
+                    Ok(true) => {}
+                    Ok(false) => self.stop("dependency_budget"),
+                    Err(()) => self.report.rejected_lockfiles += 1,
+                }
+                return;
+            }
+            FileKind::Config => Vec::new(),
+        };
+        for finding in findings {
+            self.report.record(finding, self.options.max_findings);
+        }
+        if self.has_time() {
+            for finding in secrets::scan_text(&text, &shown) {
+                self.report.record(finding, self.options.max_findings);
+            }
+        }
+    }
+
+    fn visit(&mut self, path: &Path, depth: usize) {
+        if !self.has_time() {
+            return;
+        }
+        if self.report.visited_entries >= self.options.max_entries {
+            self.stop("entry_budget");
+            return;
+        }
+        self.report.visited_entries += 1;
+        let Ok(meta) = fs::symlink_metadata(path) else {
+            self.report.skipped_files += 1;
+            return;
+        };
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if meta.file_attributes() & 0x400 != 0 {
+                self.report.skipped_files += 1;
+                return;
+            }
+        }
+        if meta.file_type().is_symlink() {
+            self.report.skipped_files += 1;
+            return;
+        }
+        if meta.is_file() {
+            self.scan_file(path);
+            return;
+        }
+        if !meta.is_dir() {
+            return;
+        }
+        if depth >= self.options.max_depth {
+            self.report.skipped_files += 1;
+            return;
+        }
+        let Ok(entries) = fs::read_dir(path) else {
+            self.report.skipped_files += 1;
+            return;
+        };
+        for entry in entries {
+            if !self.has_time() {
+                break;
+            }
+            match entry {
+                Ok(entry) => {
+                    let child = entry.path();
+                    let name = entry.file_name();
+                    if name.to_str().is_some_and(is_skipped_dir_name)
+                        && entry.file_type().is_ok_and(|t| t.is_dir())
+                    {
+                        if self.report.visited_entries == self.options.max_entries {
+                            self.stop("entry_budget");
+                            break;
+                        }
+                        self.report.visited_entries += 1;
+                        continue;
+                    }
+                    self.visit(&child, depth + 1);
+                }
+                Err(_) => {
+                    if self.report.visited_entries == self.options.max_entries {
+                        self.stop("entry_budget");
+                        break;
+                    }
+                    self.report.visited_entries += 1;
+                    self.report.skipped_files += 1;
+                }
+            }
+        }
     }
 }
 
 /// Scans files and directories and returns the finished report.
 pub fn scan_paths(paths: &[PathBuf], options: &ScanOptions) -> Report {
-    let mut report = Report::default();
+    let mut walk = Walk {
+        options,
+        deadline: Instant::now() + Duration::from_secs(options.max_seconds.min(20)),
+        report: Report::default(),
+        lockfiles: Lockfiles::default(),
+    };
     for path in paths {
-        visit(path, 0, options, &mut report);
+        if !walk.has_time() {
+            break;
+        }
+        walk.visit(path, 0);
     }
-    report.finish(options.max_findings);
-    report
+    walk.lockfiles.check(
+        options.osv_directory.as_deref(),
+        options.osv_index_directory.as_deref(),
+        walk.deadline,
+        options.max_findings,
+        &mut walk.report,
+    );
+    walk.report.sort_retained();
+    walk.report
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -137,6 +255,34 @@ mod tests {
 
     fn rules(report: &Report) -> Vec<&str> {
         report.findings.iter().map(|f| f.rule.as_str()).collect()
+    }
+
+    #[test]
+    fn file_and_entry_budgets_mark_incomplete_reports() {
+        let dir = TempDir::new("scan_budgets");
+        dir.write("a.yml", "name: example");
+        dir.write("b.yml", "name: example");
+        let roots = [dir.path().to_path_buf()];
+        let files = scan_paths(
+            &roots,
+            &ScanOptions {
+                max_files: 1,
+                ..ScanOptions::default()
+            },
+        );
+        assert_eq!(files.scanned_files, 1);
+        assert!(files.truncated);
+        assert_eq!(files.stop_reason, Some("file_budget"));
+        let entries = scan_paths(
+            &roots,
+            &ScanOptions {
+                max_entries: 2,
+                ..ScanOptions::default()
+            },
+        );
+        assert_eq!(entries.visited_entries, 2);
+        assert!(entries.truncated);
+        assert_eq!(entries.stop_reason, Some("entry_budget"));
     }
 
     #[test]

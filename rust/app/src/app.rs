@@ -1,11 +1,15 @@
 //! The window: state of the orchestrator, the table of modules, the command form, the findings
 //! and the log.
 
+mod stage2;
+
 use crate::api::ModuleRow;
 use crate::events::BusEvent;
 use crate::findings::{self, Filter, Finding, ScanSnapshot, ScanState, Severity};
 use crate::form::{default_arg, selected_scan_args, Form};
 use crate::history::HistoryPage;
+use crate::settings::Settings;
+use crate::tasks::{self, Input, Task};
 use crate::text;
 use crate::theme::{self, ACCENT, AMBER, BLUE, GREEN, MUTED, ORANGE, RED};
 use crate::tray::{Tray, TrayAction};
@@ -14,6 +18,9 @@ use crate::worker::{Command, Done, Event, Request, Worker};
 use avscan_launcher as launcher;
 use eframe::egui;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+#[cfg(windows)]
+use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -94,10 +101,23 @@ enum Action {
     Start,
     Stop,
     Module(String, &'static str),
+    #[cfg(windows)]
+    Pick(Task, bool),
+    #[cfg(windows)]
+    PickOsvDirectory,
+    #[cfg(windows)]
+    PickCapture,
+    RepeatCapture,
+    AnalyzeRecoveredCapture(String),
+    DeleteRecoveredCapture(String),
+    CancelCapture,
+    #[cfg(windows)]
+    ExportWindows,
     Run(String, String, Value),
 }
 
 pub struct App {
+    stage2: stage2::StageTwo,
     ctx: egui::Context,
     args: Vec<String>,
     worker: Option<Worker>,
@@ -109,6 +129,12 @@ pub struct App {
     closing: bool,
     tab: Tab,
     form: Form,
+    task: Task,
+    settings: Settings,
+    settings_error: Option<String>,
+    osv_preparation: Option<Value>,
+    osv_prepare_error: Option<String>,
+    task_paths: HashMap<Task, String>,
     scan_paths: String,
     scan_scope: ScopeChoice,
     scan_history: Option<HistoryPage>,
@@ -119,7 +145,9 @@ pub struct App {
     export_status: Option<Result<PathBuf, String>>,
     running: u32,
     note: Option<(bool, String)>,
-    module_result: Option<Value>,
+    module_results: HashMap<String, Result<Option<Value>, String>>,
+    pending_module: Option<String>,
+    backup_event: Option<Value>,
     findings: Vec<Finding>,
     next_seq: u64,
     filter: Filter,
@@ -136,7 +164,15 @@ pub struct App {
 impl App {
     pub fn new(ctx: egui::Context, args: Vec<String>) -> Self {
         theme::apply(&ctx);
-        let mut app = Self {
+        let mut app = Self::initial(ctx, args);
+        app.tray = Tray::new();
+        app.start();
+        app
+    }
+
+    fn initial(ctx: egui::Context, args: Vec<String>) -> Self {
+        Self {
+            stage2: stage2::StageTwo::default(),
             ctx,
             args,
             worker: None,
@@ -148,6 +184,12 @@ impl App {
             closing: false,
             tab: Tab::Check,
             form: Form::default(),
+            task: Task::default(),
+            settings: Settings::default(),
+            settings_error: None,
+            osv_preparation: None,
+            osv_prepare_error: None,
+            task_paths: HashMap::new(),
             scan_paths: String::new(),
             scan_scope: ScopeChoice::Selected,
             scan_history: None,
@@ -158,7 +200,9 @@ impl App {
             export_status: None,
             running: 0,
             note: None,
-            module_result: None,
+            module_results: HashMap::new(),
+            pending_module: None,
+            backup_event: None,
             findings: Vec::new(),
             next_seq: 0,
             filter: Filter::default(),
@@ -168,14 +212,13 @@ impl App {
             full_requested: false,
             cancel_requested: false,
             stream: String::new(),
-            tray: Tray::new(),
+            tray: None,
             tooltip: String::new(),
-        };
-        app.start();
-        app
+        }
     }
 
     fn start(&mut self) {
+        self.stage2 = stage2::StageTwo::default();
         self.modules.clear();
         self.log.clear();
         self.message = None;
@@ -195,6 +238,9 @@ impl App {
         self.stream.clear();
         self.note = None;
         self.running = 0;
+        self.module_results.clear();
+        self.pending_module = None;
+        self.backup_event = None;
         match launcher::parse_args(&self.args) {
             Ok(options) => {
                 self.worker = Some(Worker::spawn(options, self.ctx.clone()));
@@ -224,11 +270,28 @@ impl App {
             if module_id == "antivirus" {
                 match command.as_str() {
                     "scan.file" => self.file_scan = FileScan::Pending,
-                    "scan.full" => self.full_requested = true,
+                    "scan.full" | "scan.retry" => {
+                        self.full_requested = true;
+                        self.file_scan = FileScan::Idle;
+                    }
                     "scan.stop" => self.cancel_requested = true,
                     _ => {}
                 }
             }
+            if command == "vuln.prepare_osv" {
+                self.osv_preparation = None;
+                self.osv_prepare_error = None;
+            } else if !matches!(
+                command.as_str(),
+                "backup.status"
+                    | "backup.cancel"
+                    | "vuln.osv_status"
+                    | "proc.baseline_status"
+                    | "integrity.profiles"
+            ) {
+                self.module_results.remove(&module_id);
+            }
+            self.pending_module = Some(module_id.clone());
             let request = Request {
                 module_id,
                 command,
@@ -237,7 +300,6 @@ impl App {
             worker.send(Command::Run(request));
             self.running += 1;
             self.note = None;
-            self.module_result = None;
         }
     }
 
@@ -252,26 +314,64 @@ impl App {
     }
 
     fn take_event(&mut self, event: &BusEvent, update_scan: bool) {
+        if event.source == "log_hunter"
+            && event.topic == "log_hunter.ioc"
+            && event.data["finding_id"].is_string()
+            && !self.stage2.add_windows_finding(event.data.clone())
+        {
+            return;
+        }
+        if event.source == "integrity_monitor"
+            && event.topic == "integrity_monitor.report"
+            && update_scan
+            && event.data.get("background") == Some(&Value::Bool(true))
+        {
+            if let Some(name) = event.data["profile"].as_str() {
+                self.stage2
+                    .profile_updates
+                    .insert(name.into(), event.data.clone());
+            }
+        }
         if update_scan {
             if let Some(snapshot) = ScanSnapshot::from_event(event) {
                 if snapshot.state != ScanState::Running {
                     self.cancel_requested = false;
                 }
+                if snapshot.state == ScanState::Running {
+                    self.file_scan = FileScan::Idle;
+                }
                 self.full_scan = Some(snapshot);
             }
+            if event.source == "vuln_scanner"
+                && event.topic == "vuln_scanner.osv_progress"
+                && self
+                    .settings
+                    .osv_directory
+                    .as_ref()
+                    .is_some_and(|path| json!(path) == event.data["directory"])
+            {
+                self.osv_preparation = Some(event.data.clone());
+            }
+            if event.source == "backup_verifier"
+                && event.topic == "backup_verifier.report"
+                && event.data.get("job_id").is_some()
+            {
+                if let Some(Ok(Some(current))) = self.module_results.get_mut("backup_verifier") {
+                    if newer_backup_result(&event.data, current) {
+                        *current = event.data.clone();
+                    }
+                }
+                self.backup_event = Some(event.data.clone());
+            }
+            if event.source == "windows_event_adapter"
+                && event.topic == "windows_event_adapter.report"
+                && self.pending_module.as_deref() != Some("windows_event_adapter")
+            {
+                self.module_results
+                    .insert(event.source.clone(), Ok(Some(event.data.clone())));
+            }
         }
-        if update_scan
-            && event.source == "backup_verifier"
-            && event.topic == "backup_verifier.report"
-            && event.data.get("job_id").is_some()
-            && (self
-                .module_result
-                .as_ref()
-                .is_some_and(|current| current.get("job_id") == event.data.get("job_id"))
-                || (self.module_result.is_none() && self.form.module == "backup_verifier"))
-        {
-            self.module_result = Some(event.data.clone());
-        }
+
         self.next_seq += 1;
         if let Some(finding) = findings::finding_from(event, self.next_seq) {
             findings::push_finding(&mut self.findings, finding);
@@ -280,10 +380,56 @@ impl App {
 
     fn finish_command(&mut self, done: Done) {
         self.running = self.running.saturating_sub(1);
+        if self.pending_module.as_deref() == Some(&done.module_id) {
+            self.pending_module = None;
+        }
+        let mut result = done.result;
+        if let Ok(Some(report)) = &result {
+            if done.module_id == "proc_scanner" && report["baseline"].is_object() {
+                self.stage2.process_versions = Some(report["baseline"].clone());
+            } else if done.module_id == "proc_scanner" && report["versions"].is_array() {
+                self.stage2.process_versions = Some(report.clone());
+                if done.command == "proc.baseline_status" {
+                    return;
+                }
+            }
+            if report["profiles"].is_array() && done.module_id == "integrity_monitor" {
+                self.stage2.profiles = Some(report.clone());
+                if matches!(
+                    done.command.as_str(),
+                    "integrity.profile_rollback"
+                        | "integrity.profile_commit"
+                        | "integrity.profile_unwatch"
+                ) {
+                    self.clear_profile_result();
+                    self.refresh_profile_form(done.command != "integrity.profile_unwatch");
+                }
+                if done.command == "integrity.profiles" {
+                    return;
+                }
+            }
+        }
+        if done.module_id == "vuln_scanner"
+            && matches!(
+                done.command.as_str(),
+                "vuln.prepare_osv" | "vuln.osv_status"
+            )
+        {
+            match result {
+                Err(error) => self.osv_prepare_error = Some(error),
+                Ok(Some(status))
+                    if self.osv_preparation.is_none() || done.command == "vuln.osv_status" =>
+                {
+                    self.osv_preparation = Some(status);
+                }
+                _ => {}
+            }
+            return;
+        }
         if done.module_id == "antivirus" {
             match done.command.as_str() {
                 "scan.file" => {
-                    self.file_scan = match done.result {
+                    self.file_scan = match result {
                         Ok(data) => data
                             .as_ref()
                             .and_then(ScanSnapshot::from_data)
@@ -292,47 +438,73 @@ impl App {
                     };
                     return;
                 }
-                "scan.full" => self.full_requested = false,
-                "scan.stop" if done.result.is_err() => self.cancel_requested = false,
+                "scan.full" | "scan.retry" => {
+                    self.full_requested = false;
+                    if let Ok(Some(report)) = &result {
+                        if let Some(accepted) = ScanSnapshot::from_data(report) {
+                            if !self
+                                .full_scan
+                                .as_ref()
+                                .is_some_and(|latest| latest.id == accepted.id)
+                            {
+                                self.full_scan = Some(accepted);
+                            }
+                        }
+                    }
+                }
+                "scan.stop" if result.is_err() => self.cancel_requested = false,
                 _ => {}
             }
         }
-        let ok = done.result.is_ok();
-        let detail = match done.result {
-            Ok(_) if done.module_id == "antivirus" && done.command == "scan.full" => {
-                "Фоновая проверка запущена".to_string()
-            }
-            Ok(_) if done.module_id == "antivirus" && done.command == "scan.stop" => {
-                "Запрошена остановка".to_string()
-            }
-            Ok(data) => {
-                let superseded = data.as_ref().is_some_and(|reply| {
-                    reply["state"] == "running"
-                        && reply.get("job_id").is_some()
-                        && self.module_result.as_ref().is_some_and(|latest| {
-                            latest.get("job_id") == reply.get("job_id")
-                                && (latest["state"] != "running"
-                                    || latest["checked"].as_u64().unwrap_or(0)
-                                        > reply["checked"].as_u64().unwrap_or(0))
-                        })
-                });
-                if !superseded {
-                    self.module_result = data;
+        if done.module_id == "backup_verifier" {
+            if done.command == "backup.cancel" {
+                if let (Ok(Some(reply)), Some(Ok(Some(previous)))) =
+                    (&mut result, self.module_results.get("backup_verifier"))
+                {
+                    if reply["state"] == "canceling" {
+                        reply["job_id"] = previous["job_id"].clone();
+                    }
                 }
-                text::DONE_OK.to_string()
             }
-            Err(reason) => {
-                self.module_result = None;
-                reason
+            if let (Ok(Some(reply)), Some(event)) = (&mut result, &self.backup_event) {
+                if newer_backup_result(event, reply) {
+                    *reply = event.clone();
+                }
             }
-        };
-        let head = format!("{}, {}", done.module_id, done.command);
-        self.note = Some((ok, format!("{head}: {detail}")));
+        }
+        let detail = result.as_ref().err().map_or(text::DONE_OK, String::as_str);
+        self.note = Some((
+            result.is_ok(),
+            format!("{}, {}: {detail}", done.module_id, done.command),
+        ));
+        self.module_results.insert(done.module_id, result);
     }
 
     fn apply(&mut self, event: Event) {
         match event {
             Event::Starting => {}
+            Event::SettingsLoaded(result) => match result {
+                Ok(settings) => self.settings = settings,
+                Err(error) => self.settings_error = Some(error),
+            },
+            Event::SettingsSaved(result) => self.settings_error = result.err(),
+            Event::OsvPreparation(report) => {
+                if self
+                    .settings
+                    .osv_directory
+                    .as_ref()
+                    .is_some_and(|path| json!(path) == report["directory"])
+                {
+                    let already_finished = self.osv_preparation.as_ref().is_some_and(|current| {
+                        current["state"] == "prepared"
+                            && report["state"] == "running"
+                            && report["checked"].is_null()
+                    });
+                    if !already_finished {
+                        self.osv_preparation = Some(report);
+                    }
+                }
+            }
             Event::Started(summary) => {
                 self.summary = Some(summary);
                 if !matches!(self.phase, Phase::Stopping) {
@@ -408,6 +580,50 @@ impl App {
                 self.export_status = Some(result);
             }
             Event::CommandDone(done) => self.finish_command(done),
+            Event::WindowsFindings(list) => {
+                for data in list {
+                    self.take_event(
+                        &BusEvent {
+                            source: "log_hunter".into(),
+                            topic: "log_hunter.ioc".into(),
+                            data,
+                        },
+                        false,
+                    );
+                }
+            }
+            Event::BackupStatus(status) => {
+                if status["state"] != "idle"
+                    && self.pending_module.as_deref() != Some("backup_verifier")
+                {
+                    let current = self
+                        .module_results
+                        .entry("backup_verifier".into())
+                        .or_insert(Ok(None));
+                    if !matches!(current, Ok(Some(existing)) if !newer_backup_result(&status, existing))
+                    {
+                        *current = Ok(Some(status));
+                    }
+                }
+            }
+            Event::ProcessVersions(versions) => self.stage2.process_versions = Some(versions),
+            Event::IntegrityProfiles(profiles) => self.stage2.profiles = Some(profiles),
+            Event::WindowsExport(result) => {
+                self.stage2.export_running = false;
+                self.stage2.export = Some(result);
+            }
+            Event::CaptureProgress(status) => self.stage2.capture = Some(Ok(status)),
+            Event::CaptureRecovery(Ok(copies)) => {
+                self.stage2.recovered_captures = copies;
+                self.stage2.recovery_error = None;
+            }
+            Event::CaptureRecovery(Err(error)) => self.stage2.recovery_error = Some(error),
+            Event::CaptureDone(result, available) => {
+                self.stage2.capture_running = false;
+                self.stage2.capture_available = available;
+                self.stage2.capture_canceling = false;
+                self.stage2.capture = Some(result);
+            }
         }
     }
 
@@ -479,13 +695,17 @@ impl App {
         )
     }
 
-    fn supports_scan(&self, command: &str) -> bool {
+    fn command_available(&self, module: &str, command: &str) -> bool {
         matches!(self.phase, Phase::Running)
             && self.modules.iter().any(|row| {
-                row.id == "antivirus"
+                row.id == module
                     && row.state == "running"
                     && row.commands.iter().any(|name| name == command)
             })
+    }
+
+    fn supports_scan(&self, command: &str) -> bool {
+        self.command_available("antivirus", command)
     }
 
     fn full_is_running(&self) -> bool {
@@ -498,7 +718,6 @@ impl App {
         theme::card()
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                ui.heading("Запустить проверку");
                 let dropped = ui.input(|input| input.raw.dropped_files.clone());
                 if !dropped.is_empty() {
                     self.scan_scope = ScopeChoice::Selected;
@@ -533,12 +752,16 @@ impl App {
                     && !self.full_is_running();
                 match self.scan_scope {
                     ScopeChoice::Selected => {
-                        let label = ui.label("Абсолютные пути, по одному в строке");
+                        #[cfg(windows)]
+                        if let Some(action) = pick_buttons(ui, Task::Antivirus) {
+                            return Some(action);
+                        }
+                        let label = ui.label("Выбранные пути");
                         ui.add(
                             egui::TextEdit::multiline(&mut self.scan_paths)
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(3)
-                                .hint_text(r"C:\Users\Имя\AVScan-Scan\файл.txt"),
+                                .hint_text("Выберите файлы или вставьте пути по одному в строке"),
                         )
                         .labelled_by(label.id);
                         ui.colored_label(MUTED, "Можно перетащить файлы и папки в окно.");
@@ -568,14 +791,10 @@ impl App {
                                 return action;
                             }
                         } else if let Err(error) = selection {
-                            ui.colored_label(
-                                if self.scan_paths.trim().is_empty() {
-                                    MUTED
-                                } else {
-                                    AMBER
-                                },
-                                error,
-                            );
+                            if !self.scan_paths.trim().is_empty() {
+                                ui.colored_label(AMBER, error);
+                            }
+                            ui.add_enabled(false, theme::primary("Проверить выбранное"));
                         }
                     }
                     ScopeChoice::All => {
@@ -636,52 +855,73 @@ impl App {
     }
 
     fn show_results(&mut self, ui: &mut egui::Ui) {
-        let open_findings = theme::card()
-            .show(ui, |ui| {
-                ui.set_width(ui.available_width());
-                ui.heading("Ход и результат");
-                ui.strong("Выбранные файлы и папки");
-                let mut flagged = 0;
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Результат проверки");
+            let mut flagged = 0;
+            if self.full_requested {
+                show_pending(ui, "Запуск проверки");
+            } else if let Some(snapshot) = self
+                .full_scan
+                .as_ref()
+                .filter(|_| matches!(self.file_scan, FileScan::Idle))
+            {
+                flagged = snapshot.flagged;
+                if self.cancel_requested && snapshot.state == ScanState::Running {
+                    show_pending(ui, "Остановка запрошена");
+                } else {
+                    show_snapshot(ui, snapshot);
+                }
+            } else {
                 match &self.file_scan {
                     FileScan::Idle => {
-                        ui.colored_label(MUTED, "Проверка ещё не запускалась.");
+                        ui.colored_label(MUTED, "Здесь появится результат после запуска проверки.");
                     }
-                    FileScan::Pending => {
-                        show_pending(ui, "Проверка выполняется");
-                    }
+                    FileScan::Pending => show_pending(ui, "Проверка выполняется"),
                     FileScan::Result(snapshot) => {
-                        flagged += snapshot.flagged;
+                        flagged = snapshot.flagged;
                         show_snapshot(ui, snapshot);
                     }
                     FileScan::NoReport => {
                         theme::status(ui, "Итоговые счётчики недоступны", AMBER);
-                        ui.label("Установите окно и антивирусный модуль из одного выпуска AVScan.");
                     }
-                    FileScan::Failed(error) => {
-                        theme::status(ui, "Не удалось получить результат", RED);
-                        ui.label(error);
-                    }
+                    FileScan::Failed(error) => show_error(ui, error),
                 }
-                ui.separator();
-                ui.strong("Фоновая проверка");
-                if self.full_requested {
-                    show_pending(ui, "Запуск проверки");
-                } else if let Some(snapshot) = &self.full_scan {
-                    flagged += snapshot.flagged;
-                    if self.cancel_requested && snapshot.state == ScanState::Running {
-                        show_pending(ui, "Остановка запрошена");
-                    } else {
-                        show_snapshot(ui, snapshot);
-                    }
-                } else {
-                    ui.colored_label(MUTED, "Проверка ещё не запускалась.");
+            }
+            if let Some(Err(error)) = self.module_results.get("antivirus") {
+                show_error(ui, error);
+            }
+            ui.horizontal_wrapped(|ui| {
+                if flagged > 0 && ui.button("Открыть находки").clicked() {
+                    self.open_findings(Task::Antivirus);
                 }
-                flagged != 0 && !self.findings.is_empty() && ui.button("Открыть находки").clicked()
-            })
-            .inner;
-        if open_findings {
-            self.tab = Tab::Findings;
-        }
+                if (self.full_scan.is_some() || matches!(self.file_scan, FileScan::Result(_)))
+                    && ui.button("История проверок").clicked()
+                {
+                    self.tab = Tab::History;
+                    self.refresh_history();
+                }
+            });
+        });
+    }
+
+    fn open_findings(&mut self, task: Task) {
+        self.filter = Filter {
+            source: if task == Task::WindowsLogs {
+                "log_hunter"
+            } else {
+                task.module()
+            }
+            .to_string(),
+            text: if task == Task::WindowsLogs {
+                "windows.".into()
+            } else {
+                String::new()
+            },
+            ..Filter::default()
+        };
+        self.selected = None;
+        self.tab = Tab::Findings;
     }
 
     fn commands_of(&self, id: &str) -> Vec<String> {
@@ -699,12 +939,12 @@ impl App {
     fn draw_status(&self, ui: &mut egui::Ui) -> Option<Action> {
         match &self.phase {
             Phase::Starting => {
-                ui.label("Запуск оркестратора…");
+                ui.label("Подготовка AVScan…");
                 None
             }
             Phase::Running => {
                 ui.label(self.running_text());
-                if ui.button("Остановить").clicked() {
+                if self.tab == Tab::Modules && ui.button("Остановить AVScan").clicked() {
                     Some(Action::Stop)
                 } else {
                     None
@@ -736,7 +976,11 @@ impl App {
             theme::card().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
-                    ui.strong(&row.id);
+                    if let Some(task) = Task::from_module(&row.id) {
+                        ui.strong(task.label());
+                    } else {
+                        ui.strong(&row.id);
+                    }
                     theme::status(ui, state_text(&row.state), state_color(&row.state));
                     let connected = matches!(self.phase, Phase::Running);
                     let can_start = connected && matches!(row.state.as_str(), "failed" | "stopped");
@@ -759,7 +1003,12 @@ impl App {
                     ui.colored_label(RED, error);
                 }
                 if !row.commands.is_empty() {
-                    ui.colored_label(MUTED, row.commands.join("  ·  "));
+                    egui::CollapsingHeader::new("Технические сведения")
+                        .id_salt(&row.id)
+                        .show(ui, |ui| {
+                            ui.monospace(&row.id);
+                            ui.label(row.commands.join("  ·  "));
+                        });
                 }
             });
         }
@@ -774,70 +1023,399 @@ impl App {
     }
 
     fn draw_check(&mut self, ui: &mut egui::Ui) -> Option<Action> {
-        let mut action = None;
-        if ui.available_width() >= 820.0 {
-            ui.columns(2, |columns| {
-                action = self.show_scan_actions(&mut columns[0]);
-                self.show_results(&mut columns[1]);
-            });
-        } else {
-            action = self.show_scan_actions(ui);
-            self.show_results(ui);
-        }
-        if !self.modules.is_empty() {
-            let advanced = egui::CollapsingHeader::new("Команды модулей")
-                .show(ui, |ui| self.draw_advanced(ui));
-            action = advanced.body_returned.flatten().or(action);
-        }
-        if let Some((ok, message)) = &self.note {
-            ui.colored_label(if *ok { MUTED } else { RED }, message);
-        }
-        if let Some(result) = &self.module_result {
-            if let Some(state) = result["state"].as_str() {
-                let (label, color) = match state {
-                    "running" => ("Проверка идёт", BLUE),
-                    "stopped" => ("Проверка остановлена", MUTED),
-                    "incomplete" => ("Проверка прервана", RED),
-                    "captured" => ("Эталон сохранён", GREEN),
-                    "verified" => ("Совпадает с эталоном", GREEN),
-                    "differences" => ("Есть отличия от эталона", AMBER),
-                    "restored" => ("Пробное восстановление завершено", GREEN),
-                    "watching" => ("Наблюдение включено", GREEN),
-                    "unwatched" => ("Наблюдение выключено", MUTED),
-                    "collected" => ("Журналы прочитаны", GREEN),
-                    "partial" => ("Журналы прочитаны частично", AMBER),
-                    "canceling" => ("Запрошена остановка", MUTED),
-                    "idle" => ("Активной операции нет", MUTED),
-                    _ => (state, MUTED),
-                };
-                ui.colored_label(color, label);
-            }
-            for (key, label) in [
-                ("checked", "Файлов обработано"),
-                ("reused_files", "Файлов из сохранённого прогресса"),
-                ("added", "Добавлено"),
-                ("changed", "Изменено"),
-                ("missing", "Отсутствует"),
-                ("records", "Событий прочитано"),
-                ("skipped_links", "Пропущено ссылок и специальных файлов"),
-            ] {
-                if let Some(count) = result[key].as_u64() {
-                    ui.label(format!("{label} — {count}"));
+        ui.horizontal_wrapped(|ui| {
+            for task in Task::ALL {
+                if ui
+                    .add(
+                        egui::Button::selectable(self.task == task, task.label())
+                            .min_size(egui::vec2(0.0, 34.0)),
+                    )
+                    .clicked()
+                {
+                    self.task = task;
                 }
             }
-            if let Some(destination) = result["destination"].as_str() {
-                ui.label("Папка пробного восстановления");
-                ui.add(egui::Label::new(destination).selectable(true));
-            }
-            egui::CollapsingHeader::new("Подробности результата").show(ui, |ui| {
-                egui::ScrollArea::vertical()
-                    .max_height(240.0)
-                    .show(ui, |ui| {
-                        ui.monospace(serde_json::to_string_pretty(result).unwrap_or_default())
-                    });
-            });
+        });
+        ui.separator();
+        ui.heading(self.task.label());
+        ui.colored_label(MUTED, self.task.description());
+
+        let mut action = if ui.available_width() >= 820.0 {
+            ui.columns(2, |columns| {
+                let action = self.draw_task_options(&mut columns[0]);
+                self.draw_task_result(&mut columns[1], self.task);
+                action
+            })
+        } else {
+            let action = self.draw_task_options(ui);
+            self.draw_task_result(ui, self.task);
+            action
+        };
+        if !self.modules.is_empty() {
+            let advanced =
+                egui::CollapsingHeader::new("Расширенные команды модулей").show(ui, |ui| {
+                    let action = self.draw_advanced(ui);
+                    if let Some((ok, message)) = &self.note {
+                        ui.colored_label(if *ok { MUTED } else { RED }, message);
+                    }
+                    if let Some(Ok(Some(report))) = self.module_results.get(&self.form.module) {
+                        tasks::report(ui, report);
+                    }
+                    action
+                });
+            action = advanced.body_returned.flatten().or(action);
         }
         action
+    }
+
+    fn draw_task_options(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let task = self.task;
+        if task == Task::Antivirus {
+            return self.show_scan_actions(ui);
+        }
+        if matches!(task, Task::Processes | Task::Integrity | Task::Network) {
+            return self.draw_stage2_options(ui, task);
+        }
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let input = task.input();
+            if input != Input::None {
+                #[cfg(windows)]
+                if let Some(action) = pick_buttons(ui, task) {
+                    return Some(action);
+                }
+                let paths = self.task_paths.entry(task).or_default();
+                let label = ui.label(if input == Input::Folder { "Путь к папке" } else { "Выбранные пути" });
+                if input == Input::Folder {
+                    ui.add(egui::TextEdit::singleline(paths).desired_width(f32::INFINITY).hint_text("Выберите папку или вставьте путь"))
+                        .labelled_by(label.id);
+                } else {
+                    ui.add(egui::TextEdit::multiline(paths).desired_width(f32::INFINITY).desired_rows(3)
+                        .hint_text("Выберите файлы или вставьте пути по одному в строке")).labelled_by(label.id);
+                }
+            }
+            if task == Task::Configuration {
+                let choose = egui::CollapsingHeader::new("Настройки базы OSV").show(ui, |ui| {
+                    if let Some(directory) = &self.settings.osv_directory {
+                        ui.add(egui::Label::new(directory.to_string_lossy()).wrap().selectable(true));
+                        if ui.button("Отключить локальную базу").clicked() {
+                            self.settings.osv_directory = None;
+                            self.osv_preparation = None;
+                            self.save_settings();
+                        }
+                    } else {
+                        ui.label("Папка локальной базы не выбрана.");
+                    }
+                    #[cfg(windows)]
+                    {
+                        ui.button("Выбрать папку базы OSV…").clicked()
+                    }
+                    #[cfg(not(windows))]
+                    false
+                });
+                #[cfg(windows)]
+                if choose.body_returned == Some(true) {
+                    return Some(Action::PickOsvDirectory);
+                }
+                #[cfg(not(windows))]
+                let _ = choose;
+                self.show_osv_preparation(ui);
+            }
+            if task == Task::Backup {
+                ui.horizontal_wrapped(|ui| {
+                    let label = ui.label("Максимальный размер крупного файла");
+                    let response = ui.add(egui::DragValue::new(&mut self.settings.backup_large_mib)
+                        .range(8..=4096).suffix(" МиБ")).labelled_by(label.id);
+                    if response.changed() || response.lost_focus() {
+                        self.save_settings();
+                    }
+                });
+            }
+            if matches!(task, Task::Configuration | Task::Backup) {
+                if let Some(error) = &self.settings_error {
+                    ui.colored_label(AMBER, format!("Не удалось сохранить или прочитать настройки: {error}"));
+                }
+            }
+            let paths = self.task_paths.get(&task).map_or("", String::as_str);
+            let args = task.args(paths);
+            if let Err(error) = args {
+                if !paths.trim().is_empty() {
+                    ui.colored_label(AMBER, error);
+                }
+            }
+            if !self.modules.iter().any(|row| row.id == task.module() && row.state == "running") {
+                ui.colored_label(AMBER, "Проверьте состояние модуля во вкладке «Модули».");
+            }
+            let busy_backup = task == Task::Backup && self.module_results.get(task.module())
+                .is_some_and(|result| matches!(result, Ok(Some(value)) if value["state"] == "running" || value["state"] == "canceling"));
+            let mut action = None;
+            ui.horizontal_wrapped(|ui| {
+                for (index, (command, label)) in task.commands().iter().enumerate() {
+                    let ready = self.running == 0 && !busy_backup && args.is_ok()
+                        && self.command_available(task.module(), command);
+                    let button = if index == 0 { theme::primary(label) } else { egui::Button::new(*label).min_size(egui::vec2(0.0, 34.0)) };
+                    if ui.add_enabled(ready, button).clicked() {
+                        if let Ok(value) = &args {
+                            let mut value = value.clone();
+                            if *command == "backup.test_background" {
+                                value["large_mib"] = json!(self.settings.backup_large_mib);
+                            }
+                            if *command == "vuln.scan_files" {
+                                if let Some(directory) = &self.settings.osv_directory {
+                                    value["osv_directory"] = json!(directory);
+                                }
+                            }
+                            action = Some(Action::Run(task.module().into(), (*command).into(), value));
+                        }
+                    }
+                }
+                if task == Task::Backup {
+                    if ui.add_enabled(self.running == 0 && self.command_available(task.module(), "backup.status"), egui::Button::new("Обновить статус")).clicked() {
+                        action = Some(Action::Run(task.module().into(), "backup.status".into(), json!({})));
+                    }
+                    if busy_backup && ui.add_enabled(self.running == 0 && self.command_available(task.module(), "backup.cancel"), egui::Button::new("Остановить сверку")).clicked() {
+                        action = Some(Action::Run(task.module().into(), "backup.cancel".into(), json!({})));
+                    }
+                    if let Some(Ok(Some(status))) = self.module_results.get(task.module()) {
+                        if let Some(job_id) = status["job_id"].as_str().filter(|_| status["resumable"] == true) {
+                            if ui.add_enabled(self.running == 0 && self.command_available(task.module(), "backup.resume"), theme::primary("Продолжить сверку")).clicked() {
+                                action = Some(Action::Run(task.module().into(), "backup.resume".into(), json!({"job_id": job_id})));
+                            }
+                        }
+                    }
+                }
+            });
+            if task == Task::WindowsLogs {
+                #[cfg(windows)]
+                if ui.add_enabled(!self.stage2.windows_findings.is_empty() && !self.stage2.export_running, egui::Button::new("Экспортировать находки с ключом…")).clicked() {
+                    action = Some(Action::ExportWindows);
+                }
+                if self.stage2.export_running {
+                    show_pending(ui, "Шифрование отчёта");
+                }
+                if let Some(result) = &self.stage2.export {
+                    match result {
+                        Ok(path) => { ui.label(format!("Отчёт и отдельный ключ сохранены. Отчёт — {}", path.display())); }
+                        Err(error) => show_error(ui, error),
+                    }
+                }
+                let count = self.stage2.windows_findings.len();
+                ui.label(format!("Находок Windows — {count}"));
+                if count > 0 && ui.button("Открыть находки Windows").clicked() {
+                    self.open_findings(task);
+                }
+            }
+            action
+        }).inner
+    }
+
+    fn draw_task_result(&mut self, ui: &mut egui::Ui, task: Task) {
+        if task == Task::Antivirus {
+            self.show_results(ui);
+            return;
+        }
+        theme::card().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading("Результат");
+            if task == Task::Network {
+                self.draw_capture(ui);
+                return;
+            }
+            if self.pending_module.as_deref() == Some(task.module()) {
+                show_pending(ui, "Проверка выполняется");
+            } else {
+                match self.module_results.get(task.module()) {
+                    Some(Ok(Some(result))) => {
+                        match task {
+                            Task::Processes => stage2::draw_process_report(ui, result),
+                            Task::Integrity => stage2::draw_profile_report(ui, result),
+                            _ => tasks::report(ui, result),
+                        }
+                        let has_findings = result["alerts"].as_u64().unwrap_or(0) > 0
+                            || result["findings"].as_u64().unwrap_or(0) > 0;
+                        if has_findings && ui.button("Открыть находки").clicked() {
+                            self.open_findings(task);
+                        }
+                    }
+                    Some(Ok(None)) => theme::status(ui, "Команда выполнена", GREEN),
+                    Some(Err(error)) => show_error(ui, error),
+                    None => {
+                        ui.colored_label(MUTED, "Здесь появится результат после запуска проверки.");
+                    }
+                }
+            }
+            if task == Task::Integrity {
+                self.draw_integrity_background(ui);
+            }
+        });
+    }
+
+    #[cfg(windows)]
+    fn pick_osv_directory(&mut self, frame: &eframe::Frame) {
+        let mut dialog = rfd::FileDialog::new().set_parent(frame);
+        if let Some(directory) = &self.settings.osv_directory {
+            dialog = dialog.set_directory(directory);
+        }
+        if let Some(directory) = dialog.pick_folder() {
+            self.settings.osv_directory = Some(directory);
+            self.osv_preparation = None;
+            self.osv_prepare_error = None;
+            self.save_settings();
+        }
+    }
+
+    fn show_osv_preparation(&self, ui: &mut egui::Ui) {
+        if let Some(error) = &self.osv_prepare_error {
+            ui.colored_label(AMBER, tasks::error_hint(error).unwrap_or(error));
+        }
+        let Some(report) = &self.osv_preparation else {
+            return;
+        };
+        match report["state"].as_str() {
+            Some("running") => {
+                let name = report["ecosystem"].as_str().unwrap_or("OSV");
+                ui.label(format!("{name} — подготовка базы"));
+                let checked = report["checked"].as_u64().unwrap_or_default();
+                if let Some(total) = report["total"].as_u64().filter(|n| *n > 0) {
+                    ui.add(
+                        egui::ProgressBar::new((checked as f64 / total as f64) as f32)
+                            .show_percentage(),
+                    );
+                } else {
+                    ui.spinner();
+                }
+            }
+            Some("prepared") => {
+                theme::status(ui, "База подготовлена", GREEN);
+            }
+            Some("error") => {
+                let error = report["message"]
+                    .as_str()
+                    .unwrap_or("Подготовка не завершена");
+                ui.colored_label(AMBER, tasks::error_hint(error).unwrap_or(error));
+            }
+            _ => {}
+        }
+    }
+
+    fn save_settings(&self) {
+        if let Some(worker) = &self.worker {
+            worker.send(Command::SaveSettings(self.settings.clone()));
+        }
+    }
+
+    fn begin_capture(&mut self, command: Command) {
+        if let Some(worker) = &self.worker {
+            self.stage2.capture = Some(Ok(json!({"state": "running"})));
+            self.stage2.capture_running = true;
+            self.stage2.capture_canceling = false;
+            worker.send(command);
+        }
+    }
+
+    #[cfg(windows)]
+    fn pick_capture(&mut self, frame: &eframe::Frame) {
+        if let Some(path) = rfd::FileDialog::new()
+            .set_parent(frame)
+            .add_filter("Сетевой захват", &["pcap", "pcapng"])
+            .pick_file()
+        {
+            self.begin_capture(Command::ImportCapture(path));
+        }
+    }
+
+    #[cfg(windows)]
+    fn export_windows(&mut self, frame: &eframe::Frame) {
+        let Some(report) = rfd::FileDialog::new()
+            .set_parent(frame)
+            .set_title("Сохранить зашифрованный отчёт Windows")
+            .set_file_name("avscan-windows.avlog.json")
+            .add_filter("Отчёт AVScan", &["json"])
+            .save_file()
+        else {
+            return;
+        };
+        let Some(key) = rfd::FileDialog::new()
+            .set_parent(frame)
+            .set_title("Сохранить отдельный файл ключа")
+            .set_file_name("avscan-windows.key")
+            .add_filter("Ключ AVScan", &["key"])
+            .save_file()
+        else {
+            return;
+        };
+        if let Some(worker) = &self.worker {
+            self.stage2.export = None;
+            self.stage2.export_running = true;
+            worker.send(Command::ExportWindows {
+                report,
+                key,
+                findings: self.stage2.windows_findings.clone(),
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    fn pick_paths(&mut self, task: Task, folder: bool, frame: &eframe::Frame) {
+        let roots = self
+            .modules
+            .iter()
+            .find(|row| row.id == task.module())
+            .and_then(|row| row.scan_roots.as_ref())
+            .and_then(|roots| roots.first())
+            .map(PathBuf::from);
+        let mut dialog = rfd::FileDialog::new().set_parent(frame);
+        let current = if task == Task::Antivirus {
+            self.scan_paths.as_str()
+        } else {
+            self.task_paths.get(&task).map_or("", String::as_str)
+        };
+        if let Some(directory) = current
+            .lines()
+            .next()
+            .map(Path::new)
+            .and_then(|path| {
+                if path.is_dir() {
+                    Some(path)
+                } else {
+                    path.parent()
+                }
+            })
+            .filter(|path| path.is_absolute())
+            .map(Path::to_path_buf)
+            .or(roots)
+            .or_else(|| {
+                std::env::var_os("USERPROFILE").map(|p| PathBuf::from(p).join("AVScan-Scan"))
+            })
+        {
+            dialog = dialog.set_directory(directory);
+        }
+        let picked = if folder {
+            dialog.pick_folder().map(|path| vec![path])
+        } else {
+            dialog.pick_files()
+        };
+        if let Some(paths) = picked {
+            let field = if task == Task::Antivirus {
+                self.scan_scope = ScopeChoice::Selected;
+                &mut self.scan_paths
+            } else {
+                self.task_paths.entry(task).or_default()
+            };
+            if task.input() == Input::Folder {
+                field.clear();
+            }
+            for path in paths {
+                let path = path.to_string_lossy();
+                if field.lines().any(|line| line.trim() == path) {
+                    continue;
+                }
+                if !field.is_empty() && !field.ends_with('\n') {
+                    field.push('\n');
+                }
+                field.push_str(&path);
+            }
+        }
     }
 
     fn draw_advanced(&mut self, ui: &mut egui::Ui) -> Option<Action> {
@@ -891,6 +1469,7 @@ impl App {
                 | "backup.catalog"
                 | "backup.verify"
                 | "backup.restore_sample"
+                | "backup.test_background"
                 | "backup.catalog_background"
                 | "backup.verify_background"
         );
@@ -1092,7 +1671,12 @@ impl App {
         }
     }
 
-    fn draw_scan_history(&mut self, ui: &mut egui::Ui) {
+    fn draw_scan_history(&mut self, ui: &mut egui::Ui) -> Option<Action> {
+        let mut retry = None;
+        let allow_retry = self.running == 0
+            && !self.full_requested
+            && !self.full_is_running()
+            && self.supports_scan("scan.retry");
         let connected = matches!(self.phase, Phase::Running) && self.worker.is_some();
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1189,9 +1773,34 @@ impl App {
                             ui.small(format!("Путей без сохранённого имени: {omitted}"));
                         }
                         show_snapshot(ui, &entry.snapshot);
+                        if entry.snapshot.state == ScanState::Interrupted {
+                            ui.small("Счётчики сохранены до прерывания. Запустите новую проверку на вкладке «Антивирус».");
+                        } else if entry.retry_paths_incomplete {
+                            ui.small("Записаны пропуски, обнаруженные до завершения обхода.");
+                        }
+                        if entry.retry_available {
+                            ui.small(format!("Сохранено пропусков: {}", entry.retry_count));
+                            if ui
+                                .add_enabled(
+                                    allow_retry,
+                                    egui::Button::new("Повторить для пропущенных объектов"),
+                                )
+                                .clicked()
+                            {
+                                retry = Some(entry.id.clone());
+                            }
+                        }
                     });
             }
         });
+        let id = retry?;
+        self.tab = Tab::Check;
+        self.task = Task::Antivirus;
+        Some(Action::Run(
+            "antivirus".into(),
+            "scan.retry".into(),
+            json!({"id": id}),
+        ))
     }
 
     fn draw_tabs(&mut self, ui: &mut egui::Ui) {
@@ -1223,10 +1832,9 @@ impl App {
         theme::card().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.label(egui::RichText::new("AVScan").size(30.0).strong());
-                ui.colored_label(MUTED, "Локальные проверки");
+                ui.label(egui::RichText::new("AVScan").size(28.0).strong());
+                action = self.draw_status(ui);
             });
-            ui.horizontal_wrapped(|ui| action = self.draw_status(ui));
             if let Some(message) = &self.message {
                 ui.colored_label(RED, message);
             }
@@ -1241,10 +1849,7 @@ impl App {
             .show(ui, |ui| match self.tab {
                 Tab::Modules => self.draw_modules_tab(ui),
                 Tab::Check => self.draw_check(ui),
-                Tab::History => {
-                    self.draw_scan_history(ui);
-                    None
-                }
+                Tab::History => self.draw_scan_history(ui),
                 Tab::Findings => {
                     theme::card().show(ui, |ui| {
                         ui.set_width(ui.available_width());
@@ -1259,6 +1864,61 @@ impl App {
     }
 }
 
+#[cfg(windows)]
+fn pick_buttons(ui: &mut egui::Ui, task: Task) -> Option<Action> {
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        if matches!(task.input(), Input::Files | Input::FilesOrFolders)
+            && ui.button("Выбрать файлы…").clicked()
+        {
+            action = Some(Action::Pick(task, false));
+        }
+        if matches!(task.input(), Input::Folder | Input::FilesOrFolders)
+            && ui.button("Выбрать папку…").clicked()
+        {
+            action = Some(Action::Pick(task, true));
+        }
+    });
+    action
+}
+
+fn show_error(ui: &mut egui::Ui, error: &str) {
+    theme::status(ui, "Не удалось выполнить проверку", RED);
+    if let Some(hint) = tasks::error_hint(error) {
+        ui.label(hint);
+        egui::CollapsingHeader::new("Сообщение модуля").show(ui, |ui| {
+            ui.label(error);
+        });
+    } else {
+        ui.label(error);
+    }
+}
+
+fn newer_backup_result(candidate: &Value, current: &Value) -> bool {
+    if candidate.get("job_id").is_none_or(Value::is_null)
+        || candidate.get("job_id") != current.get("job_id")
+        || (current["state"] != "running" && current["state"] != "canceling")
+    {
+        return false;
+    }
+    if candidate["state"] != "running" {
+        return true;
+    }
+    if current["state"] == "canceling" {
+        return false;
+    }
+    let restoring = candidate["phase"] == "restore";
+    let was_restoring = current["phase"] == "restore";
+    if restoring != was_restoring {
+        return restoring;
+    }
+    let key = if restoring {
+        "restored_bytes"
+    } else {
+        "checked"
+    };
+    candidate[key].as_u64().unwrap_or_default() > current[key].as_u64().unwrap_or_default()
+}
 fn show_pending(ui: &mut egui::Ui, label: &str) {
     ui.horizontal_wrapped(|ui| {
         ui.spinner();
@@ -1271,10 +1931,12 @@ fn scan_status(scan: &ScanSnapshot) -> (&'static str, egui::Color32) {
         ScanState::Running => ("Проверка выполняется", BLUE),
         ScanState::Stopped => ("Проверка остановлена", AMBER),
         ScanState::Failed => ("Проверка прервана ошибкой", RED),
+        ScanState::Interrupted => ("Проверка прервана при закрытии AVScan", AMBER),
         ScanState::Finished if scan.scanned == 0 && scan.errors > 0 => {
             ("Не удалось полностью проверить ни одного файла", RED)
         }
         ScanState::Finished if scan.partial => ("Проверка завершена частично", AMBER),
+        ScanState::Finished if scan.scanned == 0 => ("Нет файлов для проверки", AMBER),
         ScanState::Finished => ("Проверка завершена", BLUE),
     }
 }
@@ -1317,6 +1979,27 @@ fn show_snapshot(ui: &mut egui::Ui, scan: &ScanSnapshot) {
         }
     });
     ui.small(format!("Длительность {:.0} с", scan.seconds));
+    if let Some(version) = &scan.signature_version {
+        ui.small(format!("База сигнатур — {version}"));
+    }
+    for (reason, count) in &scan.coverage_reasons {
+        let label = match reason.as_str() {
+            "access_denied" => "Нет доступа",
+            "not_found" => "Путь не найден или недоступен",
+            "read_failed" => "Ошибка чтения",
+            "short_read" => "Файл прочитан не до конца",
+            "file_changed" => "Файл изменился во время проверки",
+            "archive_limit" => "Достигнут лимит архива",
+            "archive_encrypted" => "Архив зашифрован",
+            "archive_incomplete" => "Архив прочитан частично",
+            "file_size_limit" => "Превышен размер файла",
+            "file_count_limit" => "Достигнут лимит файлов",
+            "unsupported_object" => "Ссылка или специальный файл",
+            "retry_path_unavailable" => "Прежний путь недоступен для повтора",
+            other => other,
+        };
+        ui.colored_label(AMBER, format!("{label} — {count}"));
+    }
     if scan.truncated {
         ui.colored_label(
             AMBER,
@@ -1334,7 +2017,9 @@ fn start_button(ui: &mut egui::Ui) -> Option<Action> {
 }
 
 impl eframe::App for App {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        #[cfg(not(windows))]
+        let _ = frame;
         let ctx = ui.ctx().clone();
         self.pump();
         self.handle_tray(&ctx);
@@ -1348,6 +2033,29 @@ impl eframe::App for App {
             Some(Action::Stop) => self.stop(false),
             Some(Action::Module(id, verb)) => self.module_action(id, verb),
             Some(Action::Run(module, name, args)) => self.run_command(module, name, args),
+            #[cfg(windows)]
+            Some(Action::Pick(task, folder)) => self.pick_paths(task, folder, frame),
+            #[cfg(windows)]
+            Some(Action::PickOsvDirectory) => self.pick_osv_directory(frame),
+            #[cfg(windows)]
+            Some(Action::PickCapture) => self.pick_capture(frame),
+            Some(Action::RepeatCapture) => self.begin_capture(Command::RepeatCapture),
+            Some(Action::AnalyzeRecoveredCapture(id)) => {
+                self.begin_capture(Command::AnalyzeRecoveredCapture(id))
+            }
+            Some(Action::DeleteRecoveredCapture(id)) => {
+                if let Some(worker) = &self.worker {
+                    worker.send(Command::DeleteRecoveredCapture(id));
+                }
+            }
+            Some(Action::CancelCapture) => {
+                if let Some(worker) = &self.worker {
+                    self.stage2.capture_canceling = true;
+                    worker.send(Command::CancelCapture);
+                }
+            }
+            #[cfg(windows)]
+            Some(Action::ExportWindows) => self.export_windows(frame),
             None => {}
         }
         ctx.request_repaint_after(Duration::from_millis(500));
@@ -1401,6 +2109,86 @@ mod tests {
         };
         let list = [row("running"), row("failed"), row("running")];
         assert_eq!(running_count(&list), 2);
+    }
+
+    #[test]
+    fn an_empty_scan_reports_that_there_were_no_files() {
+        let scan = ScanSnapshot::from_data(&serde_json::json!({
+            "state": "finished", "scanned": 0, "flagged": 0, "skipped": 0,
+            "errors": 0, "seconds": 0, "partial": false
+        }))
+        .unwrap();
+        assert_eq!(scan_status(&scan), ("Нет файлов для проверки", AMBER));
+    }
+
+    #[test]
+    fn backup_restore_progress_supersedes_verification_but_not_its_terminal_result() {
+        let verify = json!({"job_id": "job1", "state":"running", "phase":"verify", "checked": 90});
+        let restore =
+            json!({"job_id":"job1", "state":"running","phase":"restore","restored_bytes": 2048});
+        let done = json!({"job_id":"job1", "state":"restored"});
+        assert!(newer_backup_result(&restore, &verify));
+        assert!(!newer_backup_result(&verify, &restore));
+        assert!(newer_backup_result(&done, &restore));
+        assert!(!newer_backup_result(&restore, &done));
+    }
+
+    #[test]
+    fn guided_layout_draws_tasks_and_plain_language_results_at_both_widths() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx);
+        let mut app = App::initial(ctx.clone(), Vec::new());
+        app.task = Task::Configuration;
+        app.phase = Phase::Running;
+        app.modules.push(ModuleRow {
+            id: "vuln_scanner".into(),
+            state: "running".into(),
+            error: None,
+            commands: vec!["vuln.scan_files".into()],
+            scan_roots: None,
+        });
+        app.module_results.insert(
+            "vuln_scanner".into(),
+            Ok(Some(
+                json!({"scanned_files": 1, "summary": {"high": 1}, "findings": [
+                    {"message": "Устаревший образ", "file": "Dockerfile", "line": 1}
+                ]}),
+            )),
+        );
+        for width in [560.0, 1040.0] {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 720.0),
+                )),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app.draw(ui);
+                });
+            });
+            output.textures_delta.clear();
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|item| match &item.shape {
+                    egui::Shape::Text(text) => Some(text.galley.text()),
+                    _ => None,
+                })
+                .collect();
+            for label in [
+                "Антивирус",
+                "Проверить файлы проекта",
+                "Проверено файлов — 1",
+                "Устаревший образ",
+            ] {
+                assert!(
+                    labels.contains(&label),
+                    "missing {label} at {width}: {labels:?}"
+                );
+            }
+        }
     }
 
     #[test]

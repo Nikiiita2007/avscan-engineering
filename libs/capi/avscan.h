@@ -65,6 +65,8 @@ typedef struct avscan_options {
 /* Versions */
 AVSCAN_API uint32_t avscan_api_version(void);
 AVSCAN_API const char* avscan_version_string(void);
+/* Owned by the engine and valid until avscan_close(). */
+AVSCAN_API const char* avscan_signature_version(const avscan_engine* engine);
 
 /* Last error message of the calling thread ("" when there is none). Never NULL. */
 AVSCAN_API const char* avscan_last_error(void);
@@ -90,6 +92,7 @@ AVSCAN_API const char* avscan_result_path(const avscan_result* result);
 AVSCAN_API const char* avscan_result_message(const avscan_result* result);
 AVSCAN_API const char* avscan_result_sha256(const avscan_result* result);
 AVSCAN_API int avscan_result_score(const avscan_result* result);
+AVSCAN_API const char* avscan_result_coverage_reason(const avscan_result* result);
 AVSCAN_API int avscan_result_partial(const avscan_result* result); /* 1 if part of the content was not checked */
 AVSCAN_API size_t avscan_result_detection_count(const avscan_result* result);
 AVSCAN_API const char* avscan_result_detection_name(const avscan_result* result, size_t index); /* NULL if out of range */

@@ -59,6 +59,10 @@ uint32_t avscan_api_version(void) { return AVSCAN_API_VERSION; }
 
 const char* avscan_version_string(void) { return AVSCAN_VERSION_STRING; }
 
+const char* avscan_signature_version(const avscan_engine* e) {
+    return e ? e->scanner->db().version.c_str() : "";
+}
+
 const char* avscan_last_error(void) { return g_error.c_str(); }
 
 void avscan_options_init(avscan_options* o) {
@@ -176,6 +180,10 @@ const char* avscan_result_path(const avscan_result* r) { return r ? r->r.path.c_
 const char* avscan_result_message(const avscan_result* r) { return r ? r->r.message.c_str() : ""; }
 const char* avscan_result_sha256(const avscan_result* r) { return r ? r->r.sha256.c_str() : ""; }
 int avscan_result_score(const avscan_result* r) { return r ? r->r.score : 0; }
+const char* avscan_result_coverage_reason(const avscan_result* r) {
+    return r ? r->r.coverageReason.c_str() : "";
+}
+
 int avscan_result_partial(const avscan_result* r) { return r && r->r.partial ? 1 : 0; }
 size_t avscan_result_detection_count(const avscan_result* r) { return r ? r->r.detections.size() : 0; }
 

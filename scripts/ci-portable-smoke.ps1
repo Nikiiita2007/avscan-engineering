@@ -7,9 +7,9 @@ $ErrorActionPreference = 'Stop'
 $root = Join-Path ([IO.Path]::GetTempPath()) "avscan smoke $([guid]::NewGuid().ToString('N'))"
 $package = Join-Path $root 'AVScan'
 $moduleIds = @('antivirus', 'backup_verifier', 'integrity_monitor', 'log_hunter',
-    'proc_scanner', 'vuln_scanner', 'windows_event_adapter')
+    'net_analyzer', 'proc_scanner', 'vuln_scanner', 'windows_event_adapter')
 $processNames = @('orchestrator', 'log-hunter', 'vuln-scanner', 'avscan-module', 'proc-scanner',
-    'integrity-monitor', 'backup-verifier', 'windows-event-adapter')
+    'integrity-monitor', 'backup-verifier', 'windows-event-adapter', 'net-analyzer')
 
 function Get-PackagedChildren {
     Get-Process -Name $processNames -ErrorAction SilentlyContinue | Where-Object {
@@ -17,21 +17,95 @@ function Get-PackagedChildren {
     }
 }
 
-function Wait-ForCheck([string]$Description, [scriptblock]$Check) {
+function Wait-ForCheck([string]$Description, [scriptblock]$Check, [int]$Seconds = 30) {
     $timer = [Diagnostics.Stopwatch]::StartNew()
     do {
         if (& $Check) { return }
         Start-Sleep -Milliseconds 250
-    } while ($timer.Elapsed.TotalSeconds -lt 30)
+    } while ($timer.Elapsed.TotalSeconds -lt $Seconds)
     throw "Timed out waiting for $Description"
 }
 
 function Invoke-ModuleCommand($BaseUrl, $Headers, $Module, $Name, $CommandArgs) {
     $body = @{ name = $Name; args = $CommandArgs } | ConvertTo-Json -Depth 6
-    $result = Invoke-RestMethod -Method Post -Uri "$BaseUrl/modules/$Module/command" `
+    $result = Invoke-RestMethod -NoProxy -Method Post -Uri "$BaseUrl/modules/$Module/command" `
         -Headers $Headers -ContentType 'application/json' -Body $body -TimeoutSec 35
     if (-not $result.ok) { throw "$Module ${Name}: $($result.error)" }
     return $result.data
+}
+
+function Test-SecondStage($BaseUrl, $Headers, $Data, $Scan) {
+    $snapshot = Invoke-ModuleCommand $BaseUrl $Headers 'proc_scanner' 'proc.compare' @{}
+    if ($snapshot.state -ne 'running') { throw 'Expected a background processes comparison' }
+    Wait-ForCheck 'first process snapshot with offline signatures' {
+        $status = Invoke-ModuleCommand $BaseUrl $Headers 'proc_scanner' 'proc.compare_status' @{}
+        if ($status.state -eq 'failed') { throw $status.error }
+        $status.state -eq 'finished'
+    } 90
+    $status = Invoke-ModuleCommand $BaseUrl $Headers 'proc_scanner' 'proc.compare_status' @{}
+    if (@($status.report.changes | Where-Object signature).Count -lt 1) { throw 'No offline signature results' }
+    $first = Invoke-ModuleCommand $BaseUrl $Headers 'proc_scanner' 'proc.baseline_commit' @{ token = $status.report.token }
+    if ($first.active -lt 1) { throw 'Process baseline missing after confirmation' }
+
+    $one = Join-Path $Scan 'profile-one'
+    $two = Join-Path $Scan 'profile-two'
+    New-Item -ItemType Directory -Path $one,$two | Out-Null
+    $file = Join-Path $one 'original.txt'
+    Set-Content -LiteralPath $file 'baseline'
+    Set-Content -LiteralPath (Join-Path $two 'other.txt') 'second folder'
+    $profile = @{ name = 'Smoke profile'; paths = @($one,$two); poll_seconds = 60 }
+    $review = Invoke-ModuleCommand $BaseUrl $Headers 'integrity_monitor' 'integrity.profile_prepare' $profile
+    if ($review.state -ne 'review' -or $review.folders.Count -ne 2) { throw 'Profile review must include two folders' }
+    $commit = Invoke-ModuleCommand $BaseUrl $Headers 'integrity_monitor' 'integrity.profile_commit' @{ name = $profile.name; token = $review.token }
+    $firstVersion = $commit.profiles[0].active
+    $second = Invoke-ModuleCommand $BaseUrl $Headers 'integrity_monitor' 'integrity.profile_prepare' @{ name = $profile.name; paths = @($one) }
+    $null = Invoke-ModuleCommand $BaseUrl $Headers 'integrity_monitor' 'integrity.profile_commit' @{ name = $profile.name; token = $second.token }
+    $rolled = Invoke-ModuleCommand $BaseUrl $Headers 'integrity_monitor' 'integrity.profile_rollback' @{ name = $profile.name; version = $firstVersion }
+    if ($rolled.profiles[0].active -ne $firstVersion -or $rolled.profiles[0].versions.Count -ne 2) { throw 'Profile rollback did not activate original version' }
+    Set-Content -LiteralPath $file 'changed'
+    $check = Invoke-ModuleCommand $BaseUrl $Headers 'integrity_monitor' 'integrity.profile_check' @{ name = $profile.name }
+    if ($check.changed -ne 1 -or $check.folders.Count -ne 2) { throw 'Rolled-back folders did not participate in the comparison' }
+    $null = Invoke-ModuleCommand $BaseUrl $Headers 'integrity_monitor' 'integrity.profile_watch' @{ name = $profile.name }
+    Wait-ForCheck 'first background integrity pass' {
+        $events = Invoke-RestMethod -NoProxy "$BaseUrl/events/recent?limit=500" -Headers $Headers -TimeoutSec 5
+        @($events | Where-Object { $_.data.profile -eq $profile.name -and $_.data.background -and $_.data.changed -eq 1 }).Count -gt 0
+    } 12
+    Set-Content -LiteralPath (Join-Path $two 'other.txt') 'changed in the second folder'
+    Wait-ForCheck 'file notification before the polling interval' {
+        $events = Invoke-RestMethod -NoProxy "$BaseUrl/events/recent?limit=500" -Headers $Headers -TimeoutSec 5
+        @($events | Where-Object { $_.data.profile -eq $profile.name -and $_.data.background -and $_.data.changed -eq 2 }).Count -gt 0
+    } 12
+    $null = Invoke-RestMethod -NoProxy "$BaseUrl/events" -Method Post -Headers $Headers -ContentType 'application/json' -Body '{"topic":"host.integrity.reconcile","data":{}}' -TimeoutSec 5
+    Wait-ForCheck 'integrity reconciliation after a gap' {
+        $events = Invoke-RestMethod -NoProxy "$BaseUrl/events/recent?limit=500" -Headers $Headers -TimeoutSec 5
+        @($events | Where-Object { $_.data.profile -eq $profile.name -and $_.data.background -and $_.data.reconciled }).Count -gt 0
+    } 12
+    $null = Invoke-ModuleCommand $BaseUrl $Headers 'integrity_monitor' 'integrity.profile_unwatch' @{ name = $profile.name }
+
+    $inbox = Join-Path $Data 'modules/net_analyzer/inbox'
+    New-Item -Force -ItemType Directory -Path $inbox | Out-Null
+    $id = 'capture-smokepcapng.pcapng'
+    $bytes = [Convert]::FromHexString(
+        '0A0D0D0A1C0000004D3C2B1A01000000FFFFFFFFFFFFFFFF1C000000' +
+        '010000001400000001000000FFFF000014000000' +
+        '0600000024000000000000000000000040420F0004000000040000000000000024000000'
+    )
+    [IO.File]::WriteAllBytes((Join-Path $inbox $id), $bytes)
+    foreach ($repeat in @($false, $true)) {
+        $null = Invoke-ModuleCommand $BaseUrl $Headers 'net_analyzer' 'net.import' @{ id = $id; repeat = $repeat }
+        Wait-ForCheck 'PCAPNG report' {
+            $job = Invoke-ModuleCommand $BaseUrl $Headers 'net_analyzer' 'net.status' @{ id = $id }
+            if ($job.state -eq 'failed') { throw $job.error }
+            if ($job.state -ne 'finished') { return $false }
+            if ($job.report.stats.packets -ne 1 -or $job.report.stopped -or $job.report.progress.bytes_read -ne $bytes.Length) {
+                throw 'PCAPNG report has incorrect counters'
+            }
+            return $true
+        }
+    }
+
+    $log = Invoke-ModuleCommand $BaseUrl $Headers 'log_hunter' 'log.windows_findings' @{}
+    if ($null -eq $log.findings) { throw 'Missing durable findings list' }
 }
 
 function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow) {
@@ -82,6 +156,9 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
             $modules = Invoke-RestMethod "$baseUrl/modules" -Headers $headers -TimeoutSec 5
             $running = @($modules | Where-Object state -eq 'running' | ForEach-Object id | Sort-Object)
             $modules.Count -eq $moduleIds.Count -and ($running -join ',') -ceq ($moduleIds -join ',')
+        }
+        if (!$NativeWindow) {
+            Test-SecondStage $baseUrl $headers $data $scan
         }
         $moduleRows = Invoke-RestMethod "$baseUrl/modules" -Headers $headers -TimeoutSec 5
         $antivirus = $moduleRows | Where-Object id -eq 'antivirus'
@@ -143,6 +220,19 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
             throw 'Overlapping scan targets were counted more than once'
         }
 
+        $mixedOverlap = Invoke-ModuleCommand $baseUrl $headers 'antivirus' 'scan.full' @{
+            scope = 'selected'; paths = @($scan, $clean, $missing, $missing)
+        }
+        Wait-ForCheck 'missing child retained in scan history' {
+            $history = Invoke-RestMethod "$baseUrl/scans/history" -Headers $headers -TimeoutSec 5
+            $record = $history.scans | Where-Object id -eq $mixedOverlap.id
+            if (-not $record) { return $false }
+            if ($record.scanned -ne $uniqueCount -or $record.path_count -ne 2 -or
+                $record.errors -ne 1 -or $record.partial -ne $true) {
+                throw 'An explicitly selected missing child was lost during deduplication'
+            }
+            return $true
+        }
         $cancelFolder = Join-Path $scan 'cancel'
         New-Item -ItemType Directory -Path $cancelFolder | Out-Null
         foreach ($index in 1..16) {
@@ -206,17 +296,17 @@ function Test-PortableApp([string]$Executable, [int]$Port, [switch]$NativeWindow
             throw 'Backup verifier accepted a modified file'
         }
 
-        Wait-ForCheck 'Windows adapter to read Application and System' {
+        Wait-ForCheck 'Windows adapter to report its three channels' {
             try {
                 $logs = Invoke-ModuleCommand $baseUrl $headers 'windows_event_adapter' 'winlog.collect' @{}
             } catch {
                 if ($_.Exception.Message -like '*operation in progress*') { return $false }
                 throw
             }
-            $errors = @($logs.channels | Where-Object error)
+            $errors = @($logs.channels | Where-Object { .error -and !(.channel -eq 'Security' -and .access_denied) })
             if ($errors.Count -gt 0) { throw ($errors | ConvertTo-Json -Compress) }
             $readChannels = @($logs.channels | ForEach-Object channel | Sort-Object)
-            if (($readChannels -join ',') -cne 'Application,System') { throw 'Windows adapter lost a configured channel' }
+            if (($readChannels -join ',') -cne 'Application,Security,System') { throw 'Windows adapter lost a configured channel' }
             $checkpoints = Join-Path $data 'modules/windows_event_adapter/checkpoints.json'
             if (-not (Test-Path -LiteralPath $checkpoints)) { return $false }
             $events = Invoke-RestMethod "$baseUrl/events/recent?limit=500" -Headers $headers -TimeoutSec 5

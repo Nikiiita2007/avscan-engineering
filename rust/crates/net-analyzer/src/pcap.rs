@@ -9,18 +9,20 @@ pub const LINKTYPE_RAW: u32 = 101;
 pub const LINKTYPE_LINUX_SLL: u32 = 113;
 const GLOBAL_HEADER_LEN: usize = 24;
 const RECORD_HEADER_LEN: usize = 16;
-const MAX_PACKET_LEN: u32 = 262_144;
+pub(crate) const MAX_PACKET_LEN: u32 = 262_144;
 
 /// Errors while reading a capture.
 #[derive(Debug, Error)]
 pub enum PcapError {
     #[error("i/o error: {0}")]
     Io(#[from] io::Error),
-    #[error("not a classic pcap capture (bad magic number)")]
+    #[error("not a recognized capture (bad magic number)")]
     BadMagic,
     #[error("packet record of {0} bytes exceeds the limit")]
     PacketTooLarge(u32),
-    #[error("truncated pcap data")]
+    #[error("invalid PCAPNG {0}")]
+    InvalidBlock(&'static str),
+    #[error("truncated capture data")]
     Truncated,
 }
 
@@ -51,7 +53,7 @@ fn read_u32(bytes: &[u8], big_endian: bool) -> u32 {
 
 /// Fills `buf`. Returns `Ok(false)` on a clean end of input before the first
 /// byte and `Truncated` if the input ends in the middle of the buffer.
-fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool, PcapError> {
+pub(crate) fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> Result<bool, PcapError> {
     let mut filled = 0;
     while filled < buf.len() {
         let n = reader.read(&mut buf[filled..])?;

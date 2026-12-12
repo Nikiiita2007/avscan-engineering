@@ -50,32 +50,32 @@ struct ModuleSpec {
     wide: bool,
 }
 
-static MODULES: [ModuleSpec; 7] = [
+static MODULES: [ModuleSpec; 8] = [
     ModuleSpec {
         id: "log_hunter",
         binary: "log-hunter",
-        config: r#"{ "paths": [], "command_roots": [@ROOTS@] }"#,
+        config: r#"{ "paths": [], "command_roots": [@ROOTS@], "state_dir": @STATE@ }"#,
         optional: false,
         wide: false,
     },
     ModuleSpec {
         id: "vuln_scanner",
         binary: "vuln-scanner",
-        config: r#"{ "command_roots": [@ROOTS@] }"#,
+        config: r#"{ "command_roots": [@ROOTS@], "state_dir": @STATE@ }"#,
         optional: false,
         wide: false,
     },
     ModuleSpec {
         id: "antivirus",
         binary: "avscan-module",
-        config: r#"{ "command_roots": [@ROOTS@] }"#,
+        config: r#"{ "command_roots": [@ROOTS@], "state_dir": @STATE@ }"#,
         optional: true,
         wide: true,
     },
     ModuleSpec {
         id: "proc_scanner",
         binary: "proc-scanner",
-        config: "{}",
+        config: r#"{ "state_dir": @STATE@ }"#,
         optional: true,
         wide: false,
     },
@@ -90,6 +90,13 @@ static MODULES: [ModuleSpec; 7] = [
         id: "backup_verifier",
         binary: "backup-verifier",
         config: r#"{ "state_dir": @STATE@, "command_roots": [@ROOTS@] }"#,
+        optional: true,
+        wide: false,
+    },
+    ModuleSpec {
+        id: "net_analyzer",
+        binary: "net-analyzer",
+        config: r#"{ "state_dir": @STATE@ }"#,
         optional: true,
         wide: false,
     },

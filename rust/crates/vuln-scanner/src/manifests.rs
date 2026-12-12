@@ -48,6 +48,10 @@ fn check_section(root: &Value, section: &str, file: &str, text: &str) -> Vec<Fin
         let Some(spec) = spec.as_str() else {
             continue;
         };
+        let advisories = check(Ecosystem::Npm, name, spec);
+        if advisories.is_empty() {
+            continue;
+        }
         let line = find_line(text, &format!("\"{name}\""));
         let dep = Dep {
             name,
@@ -55,7 +59,7 @@ fn check_section(root: &Value, section: &str, file: &str, text: &str) -> Vec<Fin
             file,
             line,
         };
-        for adv in check(Ecosystem::Npm, name, spec) {
+        for adv in advisories {
             findings.push(dependency_finding(adv, &dep));
         }
     }

@@ -5,10 +5,10 @@
   "api_version": 1,
   "description": "Scans Dockerfile, package.json, requirements.txt and config files for secrets, outdated dependencies and risky Docker practices.",
   "entry": { "exe": "vuln-scanner", "args": [] },
-  "capabilities": ["vuln.scan_files", "report.mask_sensitive"],
-  "permissions": ["fs.read"],
+  "capabilities": ["vuln.scan_files", "vuln.prepare_osv", "vuln.osv_status", "report.mask_sensitive"],
+  "permissions": ["fs.read", "fs.write"],
   "events": {
-    "publishes": ["vuln_scanner.report", "vuln_scanner.log"],
+    "publishes": ["vuln_scanner.report", "vuln_scanner.log", "vuln_scanner.osv_progress"],
     "subscribes": ["host.shutdown", "vuln_scanner.scan"]
   },
   "restart": { "policy": "on_failure", "max_restarts": 2 },

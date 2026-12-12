@@ -106,13 +106,19 @@ impl Workers {
     }
 
     /// Reserves a slot; false when `limit` jobs are already running. A
-    /// successful call must be followed by `spawn`.
+    /// successful call must be followed by `spawn` or `release`.
     pub fn try_acquire(&self) -> bool {
         if self.active.load(Ordering::SeqCst) >= self.limit {
             return false;
         }
         self.active.fetch_add(1, Ordering::SeqCst);
         true
+    }
+
+    /// Returns a reservation when setup fails before the worker starts.
+    pub fn release(&self) {
+        let previous = self.active.fetch_sub(1, Ordering::SeqCst);
+        debug_assert!(previous > 0);
     }
 
     /// Runs `job` on a new thread and frees the reserved slot afterwards.

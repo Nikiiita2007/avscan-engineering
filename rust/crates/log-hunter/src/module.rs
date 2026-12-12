@@ -17,13 +17,16 @@
 //! files named in the start config are analyzed on a worker thread too (unless
 //! `follow` is set), so a large one does not delay the first `ping` answer.
 
+use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use avscan_module_kit::state::State;
 use avscan_module_kit::{check_paths, paths_from, Workers};
 use avscan_protocol::{FrameReader, Message, ProtocolError};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
 
@@ -36,7 +39,7 @@ pub const MODULE_ID: &str = "log_hunter";
 pub const IOC_TOPIC: &str = "log_hunter.ioc";
 pub const LOG_TOPIC: &str = "log_hunter.log";
 const WINDOWS_TOPIC: &str = "windows_event_adapter.batch";
-pub const CAPABILITIES: [&str; 2] = ["log.hunt", "report.mask_sensitive"];
+pub const CAPABILITIES: [&str; 3] = ["log.hunt", "report.mask_sensitive", "log.windows_findings"];
 const HOST_API: i64 = 1;
 const HUNT_COMMAND: &str = "log.hunt";
 /// How many `log.hunt` analyses may run at the same time.
@@ -81,6 +84,7 @@ pub struct ModuleConfig {
     /// Directories the `log.hunt` command may read from.
     pub command_roots: Vec<PathBuf>,
     pub rules: Rules,
+    pub state_dir: Option<PathBuf>,
 }
 
 /// Explicit `command_roots`, or else the directories of the configured paths.
@@ -124,6 +128,7 @@ impl ModuleConfig {
             mask_secrets,
             command_roots,
             rules: parse_rules(config.get("rules"), mask_secrets)?,
+            state_dir: config["state_dir"].as_str().map(PathBuf::from),
         })
     }
 }
@@ -168,15 +173,21 @@ fn notifier(out: &Out) -> Notify {
     })
 }
 
-fn analyze_file(out: &Out, path: &Path, rules: &Rules, sink: &AlertSink) {
+fn analyze_file(
+    out: &Out,
+    path: &Path,
+    rules: &Rules,
+    sink: &AlertSink,
+) -> std::io::Result<crate::hunter::Stats> {
     let file = path.display().to_string();
     let result =
         File::open(path).and_then(|f| hunt_reader(BufReader::new(f), rules, |a| emit(sink, &a)));
-    let note = match result {
+    let note = match &result {
         Ok(stats) => json!({ "message": "analysis finished", "file": file, "stats": stats }),
         Err(e) => json!({ "message": format!("cannot analyze: {e}"), "file": file }),
     };
     let _ = out.event(LOG_TOPIC, note);
+    result
 }
 
 fn recv<R: Read>(input: &mut R, frames: &mut FrameReader) -> Result<Option<Message>, ModuleError> {
@@ -231,10 +242,27 @@ fn handle_command(
     let sink = Arc::clone(sink);
     let id = request.id.clone();
     workers.spawn(move || {
+        let mut totals = crate::hunter::Stats::default();
+        let mut errors = 0;
         for path in &paths {
-            analyze_file(&out, path, &rules, &sink);
+            match analyze_file(&out, path, &rules, &sink) {
+                Ok(stats) => {
+                    totals.lines += stats.lines;
+                    totals.parsed += stats.parsed;
+                    totals.alerts += stats.alerts;
+                }
+                Err(_) => errors += 1,
+            }
         }
-        let _ = out.send(&result_message(id.as_deref(), true, None));
+        let mut result = result_message(id.as_deref(), true, None);
+        result.payload.insert(
+            "data".into(),
+            json!({
+                "files": paths.len() - errors, "errors": errors,
+                "lines": totals.lines, "parsed": totals.parsed, "alerts": totals.alerts
+            }),
+        );
+        let _ = out.send(&result);
     });
     Ok(())
 }
@@ -244,9 +272,16 @@ enum Exit {
     Closed,
 }
 
-#[derive(Default)]
+const WINDOWS_STATE: &str = "windows-findings.json";
+const WINDOWS_HISTORY: usize = 500;
+const MAX_SEEN_RECORDS: usize = 4096;
+const MAX_SEEN_BATCHES: usize = 4096;
+
+#[derive(Clone, Default, Deserialize, Serialize)]
 struct WindowsSeen {
-    records: std::collections::VecDeque<(&'static str, u64, u64)>,
+    records: VecDeque<(String, u64, u64)>,
+    batches: VecDeque<String>,
+    findings: VecDeque<Value>,
 }
 
 impl WindowsSeen {
@@ -274,25 +309,42 @@ impl WindowsSeen {
                 }
                 _ => false,
             };
-            let key = (channel, id, time);
-            if matched && !self.records.contains(&key) {
-                if self.records.len() >= 512 {
+            if matched
+                && !self.records.iter().any(|(name, record, timestamp)| {
+                    name == channel && *record == id && *timestamp == time
+                })
+            {
+                if self.records.len() >= MAX_SEEN_RECORDS {
                     self.records.pop_front();
                 }
-                self.records.push_back(key);
+                self.records.push_back((channel.into(), id, time));
                 count += 1;
             }
         }
         (count >= if channel == "Security" { 5 } else { 1 }).then_some((channel, count))
     }
 
-    fn event(&mut self, msg: &Message, out: &Out) -> Result<(), ModuleError> {
+    fn event(
+        &mut self,
+        msg: &Message,
+        out: &Out,
+        state: Option<&State>,
+    ) -> Result<(), ModuleError> {
         if msg.payload["topic"] != WINDOWS_TOPIC || msg.payload["source"] != "windows_event_adapter"
         {
             return Ok(());
         }
         let data = &msg.payload["data"];
-        if let Some((channel, count)) = self.accept(data) {
+        let Some(id) = data["batch_id"].as_str().filter(|id| {
+            !id.is_empty() && id.len() <= 80 && id.bytes().all(|c| c.is_ascii_digit() || c == b'-')
+        }) else {
+            return Ok(());
+        };
+        if self.batches.iter().any(|batch| batch == id) {
+            return out.event("log_hunter.windows_ack", json!({"batch_id": id}));
+        }
+        let mut next = self.clone();
+        let finding = next.accept(data).map(|(channel, count)| {
             let (rule, severity, label) = if channel == "Security" {
                 (
                     "windows.logon_failures",
@@ -306,18 +358,31 @@ impl WindowsSeen {
                     "Windows service installations",
                 )
             };
-            out.event(
-                IOC_TOPIC,
-                json!({
-                    "rule": rule, "severity": severity, "channel": channel, "count": count,
-                    "message": format!("{label}: {count}"),
-                }),
-            )?;
+            json!({
+                "finding_id": id, "rule": rule, "severity": severity, "channel": channel, "count": count,
+                "message": format!("{label}: {count}"),
+            })
+        });
+        if let Some(finding) = &finding {
+            if next.findings.len() >= WINDOWS_HISTORY {
+                next.findings.pop_front();
+            }
+            next.findings.push_back(finding.clone());
         }
-        if let Some(id) = data["batch_id"].as_str() {
-            out.event("log_hunter.windows_ack", json!({"batch_id": id}))?;
+        if next.batches.len() >= MAX_SEEN_BATCHES {
+            next.batches.pop_front();
         }
-        Ok(())
+        next.batches.push_back(id.to_string());
+        if let Some(state) = state {
+            state
+                .write(WINDOWS_STATE, &next, true)
+                .map_err(|error| std::io::Error::other(error.to_string()))?;
+        }
+        *self = next;
+        if let Some(finding) = finding {
+            out.event(IOC_TOPIC, finding)?;
+        }
+        out.event("log_hunter.windows_ack", json!({"batch_id": id}))
     }
 }
 
@@ -329,7 +394,19 @@ fn serve<R: Read>(
     sink: &AlertSink,
     workers: &mut Workers,
 ) -> Result<Exit, ModuleError> {
-    let mut windows = WindowsSeen::default();
+    let state = config
+        .state_dir
+        .as_deref()
+        .map(State::open)
+        .transpose()
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let mut windows: WindowsSeen = match &state {
+        Some(state) => state
+            .read(WINDOWS_STATE)
+            .map_err(|error| std::io::Error::other(error.to_string()))?
+            .unwrap_or_default(),
+        None => WindowsSeen::default(),
+    };
     while let Some(msg) = recv(input, frames)? {
         match msg.msg_type.as_str() {
             "ping" => {
@@ -337,8 +414,15 @@ fn serve<R: Read>(
                 pong.id = msg.id.clone();
                 out.send(&pong)?;
             }
+            "command" if msg.payload["name"] == "log.windows_findings" => {
+                let mut reply = command_result(&msg, true, None);
+                reply
+                    .payload
+                    .insert("data".into(), json!({"findings": windows.findings}));
+                out.send(&reply)?;
+            }
             "command" => handle_command(&msg, out, config, sink, workers)?,
-            "event" => windows.event(&msg, out)?,
+            "event" => windows.event(&msg, out, state.as_ref())?,
             "stop" => return Ok(Exit::Stop),
             _ => {}
         }
@@ -401,7 +485,7 @@ pub fn run<R: Read>(mut input: R, output: Box<dyn Write + Send>) -> Result<(), M
         let sink = Arc::clone(&sink);
         workers.spawn(move || {
             for path in &startup {
-                analyze_file(&out, path, &rules, &sink);
+                let _ = analyze_file(&out, path, &rules, &sink);
             }
         });
     }
@@ -448,6 +532,37 @@ mod tests {
         let mut wrong_provider = data;
         wrong_provider["records"][0]["provider"] = json!("Unrelated source");
         assert_eq!(WindowsSeen::default().accept(&wrong_provider), None);
+    }
+
+    #[test]
+    fn stored_windows_batch_is_acknowledged_on_redelivery_without_a_second_finding() {
+        let directory = TempDir::new("windows-replay");
+        let state = State::open(directory.path()).unwrap();
+        let message = Message::new("event").with_payload(json!({
+            "source": "windows_event_adapter",
+            "topic": WINDOWS_TOPIC,
+            "data": {"batch_id": "707-1-0", "channel": "System", "records": [
+                {"record_id": 1, "timestamp_unix_ms": 1000, "event_id": 7045, "provider": "Service Control Manager"}
+            ]}
+        }));
+        {
+            let buffer = SharedBuf::default();
+            WindowsSeen::default()
+                .event(&message, &Out::new(Box::new(buffer.clone())), Some(&state))
+                .unwrap();
+            let messages = decode_all(&buffer.0.lock().unwrap());
+            assert_eq!(messages[0].payload["topic"], IOC_TOPIC);
+            assert_eq!(messages[1].payload["topic"], "log_hunter.windows_ack");
+        }
+        let mut restored: WindowsSeen = state.read(WINDOWS_STATE).unwrap().unwrap();
+        let buffer = SharedBuf::default();
+        restored
+            .event(&message, &Out::new(Box::new(buffer.clone())), Some(&state))
+            .unwrap();
+        let messages = decode_all(&buffer.0.lock().unwrap());
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].payload["topic"], "log_hunter.windows_ack");
+        assert_eq!(restored.findings.len(), 1);
     }
 
     #[derive(Clone, Default)]
@@ -631,6 +746,8 @@ mod tests {
         assert_eq!(replies[2].payload["data"]["rule"], "ssh-bruteforce");
         assert_eq!(replies[4].id.as_deref(), Some("cmd-1"));
         assert_eq!(replies[4].payload["ok"], json!(true));
+        assert_eq!(replies[4].payload["data"]["lines"], 5);
+        assert_eq!(replies[4].payload["data"]["alerts"], 1);
     }
 
     #[test]

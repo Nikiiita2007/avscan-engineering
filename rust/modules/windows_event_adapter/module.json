@@ -28,7 +28,8 @@
   "config": {
     "channels": [
       "Application",
-      "System"
+      "System",
+      "Security"
     ],
     "poll_seconds": 15
   }

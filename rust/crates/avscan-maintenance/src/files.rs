@@ -26,10 +26,10 @@ struct Fingerprint {
     sha256: String,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Catalogue {
     version: u8,
-    root: String,
+    pub root: String,
     files: BTreeMap<String, Fingerprint>,
     skipped_links: usize,
 }
@@ -38,6 +38,10 @@ pub struct Budget<'a> {
     stop: &'a AtomicBool,
     deadline: Option<Instant>,
     remaining_bytes: u64,
+    restore_file_limit: u64,
+    bytes_read: u64,
+    next_update: Instant,
+    progress: Option<&'a mut dyn FnMut(u64)>,
     visited: usize,
     names: usize,
 }
@@ -48,6 +52,10 @@ impl<'a> Budget<'a> {
             stop,
             deadline: Some(Instant::now() + Duration::from_secs(22)),
             remaining_bytes: MAX_BYTES,
+            restore_file_limit: MAX_RESTORE_FILE,
+            bytes_read: 0,
+            next_update: Instant::now(),
+            progress: None,
             visited: 0,
             names: 0,
         }
@@ -87,6 +95,14 @@ impl<'a> Budget<'a> {
             .remaining_bytes
             .checked_sub(size as u64)
             .ok_or_else(|| anyhow!("scan byte budget exhausted"))?;
+        self.bytes_read += size as u64;
+        if let Some(progress) = &mut self.progress {
+            let now = Instant::now();
+            if now >= self.next_update {
+                progress(self.bytes_read);
+                self.next_update = now + Duration::from_secs(1);
+            }
+        }
         Ok(())
     }
 }
@@ -209,7 +225,7 @@ fn read_fingerprint(
     budget: &mut Budget<'_>,
     mut copy: Option<&mut File>,
 ) -> Result<Fingerprint> {
-    if copy.is_some() && before.len() > MAX_RESTORE_FILE {
+    if copy.is_some() && before.len() > budget.restore_file_limit {
         bail!("sample file exceeds the restore size limit");
     }
     ensure!(
@@ -304,6 +320,18 @@ pub fn snapshot(root: &Path, stop: &AtomicBool) -> Result<Catalogue> {
     visit_files(root, &mut Budget::new(stop), |_, path, _, budget| {
         hash_file(path, root, budget, None)
     })
+}
+
+pub fn snapshot_group(roots: &[PathBuf], stop: &AtomicBool) -> Result<Vec<Catalogue>> {
+    let budget = &mut Budget::new(stop);
+    roots
+        .iter()
+        .map(|root| {
+            visit_files(root, budget, |_, path, _, budget| {
+                hash_file(path, root, budget, None)
+            })
+        })
+        .collect()
 }
 
 fn visit_files(
@@ -436,12 +464,12 @@ impl ChangeSummary {
 
 pub fn compare(state: &State, root: &Path, stop: &AtomicBool) -> Result<Value> {
     Ok(compare_catalogues(
-        load(state, root)?,
-        snapshot(root, stop)?,
+        &load(state, root)?,
+        &snapshot(root, stop)?,
     ))
 }
 
-fn compare_catalogues(baseline: Catalogue, current: Catalogue) -> Value {
+pub fn compare_catalogues(baseline: &Catalogue, current: &Catalogue) -> Value {
     let mut changes = ChangeSummary::default();
     for (name, file) in &current.files {
         match baseline.files.get(name) {
@@ -577,42 +605,48 @@ impl IntegrityWatch {
         force_full: bool,
     ) -> Result<Value> {
         let baseline = load(state, root)?;
+        self.check_against(&baseline, root, &mut Budget::new(stop), force_full)
+    }
+
+    pub fn check_against(
+        &mut self,
+        baseline: &Catalogue,
+        root: &Path,
+        budget: &mut Budget<'_>,
+        force_full: bool,
+    ) -> Result<Value> {
         let full = force_full || self.runs == 0;
         let mut next = BTreeMap::new();
         let mut hashed = 0;
-        let current = visit_files(
-            root,
-            &mut Budget::new(stop),
-            |name, path, metadata, budget| {
-                let stamp = FileStamp::from_metadata(metadata)?;
-                let previous = if full {
-                    None
-                } else {
-                    self.observations
-                        .remove(name)
-                        .filter(|entry| entry.stamp == stamp)
-                };
-                let fingerprint = if let Some(previous) = previous {
-                    previous.fingerprint
-                } else {
-                    // Invalidate a stale observation even if this pass fails later.
-                    self.observations.remove(name);
-                    hashed += 1;
-                    hash_file(path, root, budget, None)?
-                };
-                next.insert(
-                    name.to_string(),
-                    ObservedFile {
-                        stamp,
-                        fingerprint: fingerprint.clone(),
-                    },
-                );
-                Ok(fingerprint)
-            },
-        )?;
+        let current = visit_files(root, budget, |name, path, metadata, budget| {
+            let stamp = FileStamp::from_metadata(metadata)?;
+            let previous = if full {
+                None
+            } else {
+                self.observations
+                    .remove(name)
+                    .filter(|entry| entry.stamp == stamp)
+            };
+            let fingerprint = if let Some(previous) = previous {
+                previous.fingerprint
+            } else {
+                // Invalidate a stale observation even if this pass fails later.
+                self.observations.remove(name);
+                hashed += 1;
+                hash_file(path, root, budget, None)?
+            };
+            next.insert(
+                name.to_string(),
+                ObservedFile {
+                    stamp,
+                    fingerprint: fingerprint.clone(),
+                },
+            );
+            Ok(fingerprint)
+        })?;
         self.observations = next;
         self.runs = (self.runs + 1) % 10;
-        let mut report = compare_catalogues(baseline, current);
+        let mut report = compare_catalogues(baseline, &current);
         report["full_hash_pass"] = json!(full);
         report["hashed_files"] = json!(hashed);
         Ok(report)
@@ -624,6 +658,8 @@ struct BackupCheckpoint {
     root: PathBuf,
     files: Observations,
 }
+
+pub const VERIFY_CHECKPOINT: &str = "verify-progress.json";
 
 pub fn backup_background(
     state: &State,
@@ -646,7 +682,7 @@ pub fn backup_background(
     let work_file = if capture {
         "catalog-progress.json"
     } else {
-        "verify-progress.json"
+        VERIFY_CHECKPOINT
     };
     let mut saved: BackupCheckpoint = state
         .read(work_file)?
@@ -700,17 +736,19 @@ pub fn backup_background(
     );
     let result = scan.and_then(|catalogue| {
         if let Some(baseline) = baseline {
-            Ok(compare_catalogues(baseline, catalogue))
+            Ok(compare_catalogues(&baseline, &catalogue))
         } else {
             save_capture(state, &target, catalogue, stop)
         }
     });
     match result {
         Ok(mut report) => {
-            match fs::remove_file(state.directory.join(work_file)) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
+            if capture {
+                discard_backup_checkpoint(state, work_file)?;
+            } else {
+                // Keep the verified stamps until the module durably records the final outcome.
+                // Resuming still opens every file and checks that its stamp matches.
+                state.write(work_file, &saved, true)?;
             }
             report["reused_files"] = json!(reused);
             Ok(report)
@@ -724,65 +762,182 @@ pub fn backup_background(
     }
 }
 
+pub fn discard_backup_checkpoint(state: &State, name: &str) -> Result<()> {
+    match fs::remove_file(state.directory.join(name)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub const DEFAULT_LARGE_MIB: u64 = 1024;
+pub const MAX_LARGE_MIB: u64 = 4096;
+const MIB: u64 = 1024 * 1024;
+
+pub fn backup_verification(mut report: Value) -> Value {
+    report["verification"] = json!({
+        "integrity": if report["state"] == "verified" { "confirmed" } else { "differences" },
+        "sample_restore": "not_checked",
+        "full_restore": "not_checked",
+    });
+    report
+}
+
+fn restore_one(
+    state: &State,
+    root: &Path,
+    name: &str,
+    expected: &Fingerprint,
+    destination: &Path,
+    budget: &mut Budget<'_>,
+) -> Result<()> {
+    budget.check()?;
+    let source = resolve_relative(root, name)?;
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)?;
+    ensure!(
+        &hash_file(&source, root, budget, Some(&mut output))? == expected,
+        "restored SHA-256 differs from the reference: {name}"
+    );
+    output.sync_all()?;
+    drop(output);
+    ensure!(
+        &hash_file(destination, &state.directory, budget, None)? == expected,
+        "restored file differs from the reference: {name}"
+    );
+    Ok(())
+}
+
 pub fn restore_sample(state: &State, root: &Path, stop: &AtomicBool) -> Result<Value> {
+    restore_with_options(state, root, stop, 0, |_, _| {})
+}
+
+pub fn restore_with_options(
+    state: &State,
+    root: &Path,
+    stop: &AtomicBool,
+    large_mib: u64,
+    mut progress: impl FnMut(u64, u64),
+) -> Result<Value> {
     let catalogue = load(state, root)?;
+    let large_limit = large_mib.min(MAX_LARGE_MIB) * MIB;
+    let large = catalogue
+        .files
+        .iter()
+        .filter(|(_, file)| file.bytes > MAX_RESTORE_FILE && file.bytes <= large_limit)
+        .max_by_key(|(_, file)| file.bytes);
     let candidates: Vec<_> = catalogue
         .files
         .iter()
         .filter(|(_, file)| file.bytes <= MAX_RESTORE_FILE)
         .collect();
     ensure!(
-        !candidates.is_empty(),
+        !candidates.is_empty() || large.is_some(),
         "no catalogue files fit the sample size limit"
     );
     let rotation = format!("sample-{}", catalogue_name(root));
-    let offset = state.read::<usize>(&rotation)?.unwrap_or(0) % candidates.len();
+    let offset = state.read::<usize>(&rotation)?.unwrap_or(0) % candidates.len().max(1);
     let count = candidates.len().min(RESTORE_COUNT);
-    let sources = candidates.iter().cycle().skip(offset).take(count).copied();
-    check_artifact_limit(state, "restored-", MAX_RESTORES)?;
+    let ordered = candidates
+        .iter()
+        .cycle()
+        .skip(offset)
+        .take(candidates.len())
+        .copied();
+    let mut sources = Vec::with_capacity(count);
+    let mut extensions = std::collections::BTreeSet::new();
+    let mut size_bands = std::collections::BTreeSet::new();
+    for (name, file) in ordered.clone() {
+        let extension = Path::new(name)
+            .extension()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .to_ascii_lowercase();
+        let size_band = usize::from(file.bytes >= 1024 * 1024);
+        if !extensions.contains(&extension) || !size_bands.contains(&size_band) {
+            extensions.insert(extension);
+            size_bands.insert(size_band);
+            sources.push((name, file));
+        }
+        if sources.len() == count {
+            break;
+        }
+    }
+    for (name, file) in ordered {
+        if sources.len() == count {
+            break;
+        }
+        if !sources.iter().any(|(selected, _)| *selected == name) {
+            sources.push((name, file));
+        }
+    }
+    if !sources.is_empty() {
+        check_artifact_limit(state, "restored-", MAX_RESTORES)?;
+    }
+    let bytes_total = 2
+        * (sources.iter().map(|(_, file)| file.bytes).sum::<u64>()
+            + large.map_or(0, |(_, file)| file.bytes));
     let name = nonce();
     let staging = state.directory.join(format!(".restore-{name}"));
     let folder = state.directory.join(format!("restored-{name}"));
     fs::create_dir(&staging)?;
     let result = (|| {
-        let mut budget = Budget::new(stop);
+        let mut update = |read| progress(read, bytes_total);
+        let mut budget = if large_mib > 0 {
+            Budget::background(stop)
+        } else {
+            Budget::new(stop)
+        };
+        budget.restore_file_limit = MAX_RESTORE_FILE.max(large_limit);
+        budget.progress = Some(&mut update);
         let mut files = Vec::new();
         for (index, (name, expected)) in sources.into_iter().enumerate() {
-            budget.check()?;
-            let source = resolve_relative(root, name)?;
-            // Isolated outputs use inert, fixed names even when the input contains an executable.
+            // Use inert output names even for executables in the backup.
             let restored_name = format!("sample-{}.bin", index + 1);
-            let destination = staging.join(&restored_name);
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&destination)?;
-            let fingerprint = hash_file(&source, root, &mut budget, Some(&mut output))?;
-            ensure!(
-                &fingerprint == expected,
-                "restored SHA-256 differs from the reference: {name}"
-            );
-            output.sync_all()?;
-            drop(output);
-            ensure!(
-                &hash_file(&destination, &state.directory, &mut budget, None)? == expected,
-                "restored file differs from the reference: {name}"
-            );
+            restore_one(
+                state,
+                root,
+                name,
+                expected,
+                &staging.join(&restored_name),
+                &mut budget,
+            )?;
             files.push(
-                json!({"source": name, "restored": restored_name, "bytes": fingerprint.bytes,
-                "sha256": fingerprint.sha256}),
+                json!({"source": name, "restored": restored_name, "bytes": expected.bytes,
+                "sha256": expected.sha256}),
             );
         }
+        let large_sample = if let Some((name, fingerprint)) = large {
+            let temporary = staging.join("large-test.bin");
+            restore_one(state, root, name, fingerprint, &temporary, &mut budget)?;
+            fs::remove_file(temporary)?;
+            json!({"file": name, "bytes": fingerprint.bytes, "state": "verified"})
+        } else if large_mib > 0 {
+            json!({"state": "no_candidate", "limit_mib": large_mib})
+        } else {
+            Value::Null
+        };
         budget.check()?;
-        fs::rename(&staging, &folder)?;
+        if files.is_empty() {
+            fs::remove_dir(&staging)?;
+        } else {
+            fs::rename(&staging, &folder)?;
+        }
+        progress(bytes_total, bytes_total);
         // The published sample is useful even if saving the next position fails.
         let rotation_saved = state
-            .write(&rotation, &((offset + count) % candidates.len()), true)
+            .write(&rotation, &((offset + 1) % candidates.len().max(1)), true)
             .is_ok();
         Ok(
-            json!({"state": "restored", "destination": folder, "files": files,
-            "sampled_files": count, "eligible_files": candidates.len(),
-            "catalogue_files": catalogue.files.len(), "rotation_saved": rotation_saved}),
+            json!({"state": "restored", "destination": if files.is_empty() { None } else { Some(folder) },
+            "files": files, "large_sample": large_sample,
+            "sampled_files": count + usize::from(large.is_some()), "eligible_files": candidates.len() + usize::from(large.is_some()),
+            "catalogue_files": catalogue.files.len(), "rotation_saved": rotation_saved,
+            "verification": {
+                "integrity": "not_checked", "sample_restore": "confirmed", "full_restore": "not_checked",
+            }}),
         )
     })();
     if result.is_err() {
@@ -860,6 +1015,12 @@ mod tests {
             backup_background(&fixture.state, &fixture.input, false, &stop, |_, _| {}).unwrap();
         assert_eq!(done["reused_files"], 0);
         assert_eq!(done["changed"], 1);
+        assert!(fixture
+            .state
+            .read::<BackupCheckpoint>(VERIFY_CHECKPOINT)
+            .unwrap()
+            .is_some());
+        discard_backup_checkpoint(&fixture.state, VERIFY_CHECKPOINT).unwrap();
         assert!(fixture
             .state
             .read::<BackupCheckpoint>("verify-progress.json")

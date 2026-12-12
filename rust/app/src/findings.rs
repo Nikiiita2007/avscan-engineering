@@ -93,6 +93,7 @@ pub enum ScanState {
     Finished,
     Stopped,
     Failed,
+    Interrupted,
 }
 
 /// A scan snapshot from a progress event, a terminal event, or a command reply.
@@ -107,6 +108,8 @@ pub struct ScanSnapshot {
     pub seconds: f64,
     pub partial: bool,
     pub truncated: bool,
+    pub signature_version: Option<String>,
+    pub coverage_reasons: Vec<(String, u64)>,
 }
 
 impl ScanSnapshot {
@@ -116,6 +119,7 @@ impl ScanSnapshot {
             "finished" => ScanState::Finished,
             "stopped" => ScanState::Stopped,
             "failed" => ScanState::Failed,
+            "interrupted" => ScanState::Interrupted,
             _ => return None,
         };
         let skipped = data.get("skipped").and_then(Value::as_u64).unwrap_or(0);
@@ -136,11 +140,18 @@ impl ScanSnapshot {
                 .get("partial")
                 .and_then(Value::as_bool)
                 .unwrap_or(false)
-                || state == ScanState::Stopped
+                || matches!(state, ScanState::Stopped | ScanState::Interrupted)
                 || skipped > 0
                 || errors > 0
                 || truncated,
             truncated,
+            signature_version: data["signature_version"].as_str().map(str::to_string),
+            coverage_reasons: data["coverage_reasons"]
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter_map(|(name, count)| Some((name.clone(), count.as_u64()?)))
+                .collect(),
         })
     }
 

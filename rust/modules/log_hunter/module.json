@@ -5,8 +5,8 @@
   "api_version": 1,
   "description": "Parses authentication logs (for example /var/log/auth.log) and reports indicators of compromise: brute force, user enumeration, logins after failures, suspicious addresses.",
   "entry": { "exe": "log-hunter", "args": [] },
-  "capabilities": ["log.hunt", "report.mask_sensitive"],
-  "permissions": ["fs.read"],
+  "capabilities": ["log.hunt", "report.mask_sensitive", "log.windows_findings"],
+  "permissions": ["fs.read", "fs.write"],
   "events": {
     "publishes": ["log_hunter.ioc", "log_hunter.log", "log_hunter.windows_ack"],
     "subscribes": ["host.shutdown", "windows_event_adapter.batch"]

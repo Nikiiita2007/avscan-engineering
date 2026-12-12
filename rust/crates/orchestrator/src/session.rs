@@ -510,10 +510,13 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Session<R, W> {
             .cloned()
             .unwrap_or_else(|| json!({}));
         if self.manifest.id == "antivirus"
-            && matches!(topic, "antivirus.scan_report" | "antivirus.scan_done")
+            && matches!(
+                topic,
+                "antivirus.scan_report" | "antivirus.scan_done" | "antivirus.progress"
+            )
         {
             if let Some(history) = &self.scan_history {
-                history.record(&data).await;
+                history.record(&data, topic == "antivirus.progress").await;
             }
         }
         let event = BusEvent {

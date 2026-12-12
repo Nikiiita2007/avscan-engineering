@@ -6,6 +6,8 @@
 pub mod dockerfile;
 pub mod manifests;
 pub mod module;
+mod osv;
+mod osv_index;
 pub mod report;
 pub mod scan;
 pub mod secrets;

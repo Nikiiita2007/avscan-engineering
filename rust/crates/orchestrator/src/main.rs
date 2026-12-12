@@ -60,6 +60,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(listen).await?;
     info!(address = %listener.local_addr()?, "Authenticated HTTP API listening");
     let history = ScanHistory::beside_config(&cli.config);
+    history.recover_interrupted();
     let orchestrator =
         Orchestrator::start_with_scan_history(specs, RunOptions::default(), Some(history));
     let hosted = HostedRunner::start(hosted, RunOptions::default());

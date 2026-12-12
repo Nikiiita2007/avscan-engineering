@@ -31,7 +31,9 @@ use thiserror::Error;
 
 use crate::alert::Alert;
 use crate::analyzer::analyze_reader;
+use crate::import::{self, Import};
 use crate::listen::{emit, AlertSink, Listener};
+use crate::offline;
 use crate::pcap::PcapError;
 use crate::rules::Rules;
 
@@ -39,6 +41,7 @@ pub const MODULE_ID: &str = "net_analyzer";
 pub const ALERT_TOPIC: &str = "net_analyzer.alert";
 pub const LOG_TOPIC: &str = "net_analyzer.log";
 pub const CAPABILITIES: [&str; 2] = ["net.analyze", "report.mask_sensitive"];
+const OFFLINE_CAPABILITIES: [&str; 3] = ["net.import", "net.status", "net.cancel"];
 const ANALYZE_COMMAND: &str = "net.analyze";
 const HOST_API: i64 = 1;
 /// How many `net.analyze` analyses may run at the same time.
@@ -83,6 +86,7 @@ pub struct ModuleConfig {
     pub command_roots: Vec<PathBuf>,
     pub listen: Option<SocketAddr>,
     pub rules: Rules,
+    pub offline_root: Option<PathBuf>,
 }
 
 /// Explicit `command_roots`, or else the directories of the configured paths.
@@ -133,12 +137,27 @@ impl ModuleConfig {
             .unwrap_or(true);
         let pcap_paths = paths_from(config.get("pcap_paths"));
         let command_roots = command_roots_from(config.get("command_roots"), &pcap_paths);
+        let offline_root = if config["offline_only"].as_bool() == Some(true) {
+            let state = config["state_dir"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| ModuleError::Config("missing capture state directory".into()))?;
+            Some(PathBuf::from(state).join("inbox"))
+        } else {
+            None
+        };
+        let offline = offline_root.is_some();
         Ok(Self {
             mask_secrets,
-            pcap_paths,
+            pcap_paths: if offline { Vec::new() } else { pcap_paths },
             command_roots,
-            listen: parse_listen(config.get("listen"))?,
+            listen: if offline {
+                None
+            } else {
+                parse_listen(config.get("listen"))?
+            },
             rules: parse_rules(config.get("rules"), mask_secrets)?,
+            offline_root,
         })
     }
 }
@@ -268,6 +287,92 @@ enum Exit {
     Closed,
 }
 
+fn offline_command(
+    request: &Message,
+    out: &Out,
+    root: &Path,
+    rules: &Rules,
+    workers: &mut Workers,
+    active: &mut Option<Arc<Import>>,
+) -> Result<(), ModuleError> {
+    let args = &request.payload["args"];
+    let id = args["id"].as_str().unwrap_or_default();
+    let command = request.payload["name"].as_str().unwrap_or_default();
+    let same = active.as_ref().filter(|job| job.id == id);
+    let reply = match command {
+        "net.cancel" | "net.status" => match same {
+            Some(job) => {
+                if command == "net.cancel" {
+                    job.stop();
+                }
+                Ok(job.value())
+            }
+            None => Err("capture import was not found".into()),
+        },
+        "net.import"
+            if same.is_some_and(|job| job.value()["state"] == "running")
+                || (same.is_some() && args["repeat"] != true) =>
+        {
+            Ok(same.expect("matching import").value())
+        }
+        "net.import" => start_import(id, out, root, rules, workers, active),
+        _ => Err("unsupported offline capture command".into()),
+    };
+    match reply {
+        Ok(data) => {
+            let mut message = command_result(request, true, None);
+            message.payload.insert("data".into(), data);
+            out.send(&message)
+        }
+        Err(error) => out.send(&command_result(request, false, Some(&error))),
+    }
+}
+
+fn start_import(
+    id: &str,
+    out: &Out,
+    root: &Path,
+    rules: &Rules,
+    workers: &mut Workers,
+    active: &mut Option<Arc<Import>>,
+) -> Result<Value, String> {
+    if active
+        .as_ref()
+        .is_some_and(|job| job.value()["state"] == "running")
+    {
+        return Err("a capture analysis is already running".into());
+    }
+    let file = import::open_staged(root, id)?;
+    if !workers.try_acquire() {
+        return Err("capture worker unavailable".into());
+    }
+    let job = Import::new(id);
+    *active = Some(job.clone());
+    let started = job.value();
+    let rules = rules.clone();
+    let out = out.clone();
+    workers.spawn(move || {
+        let report = offline::analyze(
+            file,
+            &rules,
+            &job.cancel,
+            |progress| {
+                job.set(json!({"state": "running", "id": job.id, "progress": progress}));
+            },
+            |finding| {
+                let mut data = serde_json::to_value(finding).unwrap_or_default();
+                data["import_id"] = json!(job.id);
+                let _ = out.event(ALERT_TOPIC, data);
+            },
+        );
+        job.set(match report {
+            Ok(report) => json!({"state": "finished", "id": job.id, "report": report}),
+            Err(error) => json!({"state": "failed", "id": job.id, "error": error.to_string()}),
+        });
+    });
+    Ok(started)
+}
+
 fn serve<R: Read>(
     input: &mut R,
     frames: &mut FrameReader,
@@ -275,6 +380,7 @@ fn serve<R: Read>(
     config: &ModuleConfig,
     sink: &AlertSink,
     workers: &mut Workers,
+    active: &mut Option<Arc<Import>>,
 ) -> Result<Exit, ModuleError> {
     while let Some(msg) = recv(input, frames)? {
         match msg.msg_type.as_str() {
@@ -283,7 +389,13 @@ fn serve<R: Read>(
                 pong.id = msg.id.clone();
                 out.send(&pong)?;
             }
-            "command" => handle_command(&msg, out, config, sink, workers)?,
+            "command" => {
+                if let Some(root) = &config.offline_root {
+                    offline_command(&msg, out, root, &config.rules, workers, active)?;
+                } else {
+                    handle_command(&msg, out, config, sink, workers)?;
+                }
+            }
             "stop" => return Ok(Exit::Stop),
             _ => {}
         }
@@ -292,7 +404,19 @@ fn serve<R: Read>(
 }
 
 /// Runs one module session until `stop` or until the host closes the input.
-pub fn run<R: Read>(mut input: R, output: Box<dyn Write + Send>) -> Result<(), ModuleError> {
+pub fn run<R: Read>(input: R, output: Box<dyn Write + Send>) -> Result<(), ModuleError> {
+    run_mode(input, output, false)
+}
+
+pub fn run_offline<R: Read>(input: R, output: Box<dyn Write + Send>) -> Result<(), ModuleError> {
+    run_mode(input, output, true)
+}
+
+fn run_mode<R: Read>(
+    mut input: R,
+    output: Box<dyn Write + Send>,
+    offline: bool,
+) -> Result<(), ModuleError> {
     let out = Out::new(output);
     let mut frames = FrameReader::new();
 
@@ -307,7 +431,7 @@ pub fn run<R: Read>(mut input: R, output: Box<dyn Write + Send>) -> Result<(), M
     let ack = json!({
         "api_version": HOST_API,
         "module_version": env!("CARGO_PKG_VERSION"),
-        "capabilities": CAPABILITIES,
+        "capabilities": if offline { &OFFLINE_CAPABILITIES[..] } else { &CAPABILITIES[..] },
     });
     out.send(&reply("hello_ack", ack))?;
 
@@ -317,7 +441,10 @@ pub fn run<R: Read>(mut input: R, output: Box<dyn Write + Send>) -> Result<(), M
     if start.msg_type != "start" {
         return Err(ModuleError::Handshake("expected start".to_string()));
     }
-    let config_value = start.payload.get("config").cloned().unwrap_or(Value::Null);
+    let mut config_value = start.payload.get("config").cloned().unwrap_or(Value::Null);
+    if offline {
+        config_value["offline_only"] = json!(true);
+    }
     let config = match ModuleConfig::from_value(&config_value) {
         Ok(config) => config,
         Err(e) => {
@@ -342,7 +469,19 @@ pub fn run<R: Read>(mut input: R, output: Box<dyn Write + Send>) -> Result<(), M
     }
     let listener = start_listener(&out, &config, &sink);
 
-    let exit = serve(&mut input, &mut frames, &out, &config, &sink, &mut workers);
+    let mut active = None;
+    let exit = serve(
+        &mut input,
+        &mut frames,
+        &out,
+        &config,
+        &sink,
+        &mut workers,
+        &mut active,
+    );
+    if let Some(job) = active {
+        job.stop();
+    }
     workers.join_all();
     drop(listener);
     if matches!(exit?, Exit::Stop) {

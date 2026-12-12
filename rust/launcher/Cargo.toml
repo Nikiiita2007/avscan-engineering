@@ -8,6 +8,11 @@ description = "Starts the AVScan orchestrator from a packaged folder and opens t
 # Not a member of the rust/ workspace: the launcher has no dependencies and its own lock file.
 [workspace]
 
+[[bin]]
+name = "avscan-launcher"
+path = "src/main.rs"
+test = false
+
 [profile.release]
 opt-level = "s"
 lto = true

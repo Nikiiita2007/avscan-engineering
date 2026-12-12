@@ -274,6 +274,12 @@ async fn run_module_with_scan_history(
                 return;
             }
             Outcome::Failed(reason) => {
+                if id == "antivirus" {
+                    if let Some(history) = scan_history.clone() {
+                        let _ = tokio::task::spawn_blocking(move || history.recover_interrupted())
+                            .await;
+                    }
+                }
                 let policy_allows = spec.manifest.restart_policy == RestartPolicy::OnFailure;
                 if !policy_allows || restarts >= spec.manifest.max_restarts {
                     error!(module = %id, %reason, "module failed permanently");

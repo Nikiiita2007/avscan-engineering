@@ -5,8 +5,8 @@
   "api_version": 1,
   "description": "Read-only audit of running processes and autorun entries (Run keys and Startup folders).",
   "entry": { "exe": "proc-scanner.exe" },
-  "capabilities": ["proc.scan", "autorun.scan", "system.audit"],
-  "permissions": ["fs.read"],
+  "capabilities": ["proc.scan", "autorun.scan", "system.audit", "proc.compare", "proc.compare_status", "proc.baseline_status", "proc.baseline_commit", "proc.baseline_rollback"],
+  "permissions": ["fs.read", "fs.write"],
   "events": {
     "publishes": ["proc_scanner.finding", "proc_scanner.report"]
   },

@@ -1,0 +1,15 @@
+{
+  "id": "net_analyzer",
+  "name": "Offline capture import",
+  "version": "0.1.0",
+  "api_version": 1,
+  "description": "Analyzes a local PCAP or PCAPNG selected by the user.",
+  "entry": { "exe": "net-analyzer", "args": ["--offline-module"] },
+  "capabilities": ["net.import", "net.status", "net.cancel"],
+  "permissions": ["fs.read"],
+  "events": {
+    "publishes": ["net_analyzer.alert"],
+    "subscribes": []
+  },
+  "restart": { "policy": "on_failure", "max_restarts": 2 }
+}

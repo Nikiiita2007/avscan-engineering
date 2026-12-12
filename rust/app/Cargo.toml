@@ -4,18 +4,36 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 description = "Native AVScan window (egui)"
+default-run = "avscan-app"
 
 # Not a member of the rust/ workspace: it has its own dependencies and lock file.
 [workspace]
 
+[[bin]]
+name = "avscan-app"
+path = "src/main.rs"
+test = false
+
+[[bin]]
+name = "avscan-log-decrypt"
+path = "src/bin/log_decrypt.rs"
+test = false
+
 [dependencies]
+aes-gcm = { version = "0.10.3", default-features = false, features = ["aes", "alloc", "zeroize"] }
 avscan-launcher = { path = "../launcher" }
+base64 = "0.22"
 eframe = "0.37"
+getrandom = "0.4"
+serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tempfile = "3"
 ureq = { version = "3", default-features = false, features = ["json"] }
+zeroize = "1"
 
 [target.'cfg(windows)'.dependencies]
 tray-icon = "0.26"
+rfd = { version = "0.18", default-features = false }
 
 [profile.release]
 opt-level = "s"

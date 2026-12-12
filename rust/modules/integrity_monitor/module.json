@@ -11,7 +11,14 @@
     "integrity.check",
     "integrity.watch",
     "integrity.unwatch",
-    "integrity.cancel"
+    "integrity.cancel",
+    "integrity.profiles",
+    "integrity.profile_prepare",
+    "integrity.profile_commit",
+    "integrity.profile_check",
+    "integrity.profile_rollback",
+    "integrity.profile_watch",
+    "integrity.profile_unwatch"
   ],
   "permissions": [
     "fs.read",

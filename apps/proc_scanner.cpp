@@ -9,6 +9,7 @@
 #endif
 #include "avscan.h"
 #include "modkit.hpp"
+#include "proc_baseline.hpp"
 #include "procscan.hpp"
 
 #include <windows.h>
@@ -19,6 +20,7 @@
 
 #include <initializer_list>
 #include <iostream>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -203,10 +205,13 @@ std::vector<ps::Entry> listAutorun() {
     return out;
 }
 
-std::vector<ps::Entry> listProcesses(std::size_t& unreadable) {
+std::vector<ps::Entry> listProcesses(std::size_t& unreadable, bool requireSnapshot = false) {
     std::vector<ps::Entry> out;
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snapshot == INVALID_HANDLE_VALUE) return out;
+    if (snapshot == INVALID_HANDLE_VALUE) {
+        if (requireSnapshot) throw std::runtime_error("Не удалось получить список процессов.");
+        return out;
+    }
     PROCESSENTRY32W entry;
     entry.dwSize = sizeof(entry);
     if (Process32FirstW(snapshot, &entry)) {
@@ -220,6 +225,8 @@ std::vector<ps::Entry> listProcesses(std::size_t& unreadable) {
             e.location = "process list";
             HANDLE process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, entry.th32ProcessID);
             if (process) {
+                FILETIME created{}, exited{}, kernel{}, user{};
+                if (GetProcessTimes(process, &created, &exited, &kernel, &user)) e.created = proc_audit::filetime(created);
                 DWORD size = static_cast<DWORD>(buffer.size());
                 if (QueryFullProcessImageNameW(process, 0, buffer.data(), &size)) {
                     const std::wstring image(buffer.data(), size);
@@ -234,6 +241,9 @@ std::vector<ps::Entry> listProcesses(std::size_t& unreadable) {
             }
             out.push_back(std::move(e));
         } while (Process32NextW(snapshot, &entry));
+    } else if (requireSnapshot) {
+        CloseHandle(snapshot);
+        throw std::runtime_error("Не удалось прочитать список процессов.");
     }
     CloseHandle(snapshot);
     return out;
@@ -265,6 +275,7 @@ public:
 
     // The signature database is optional: without it only the rules of procscan.hpp work.
     bool start(const json::Value& config, std::string&) {
+        baseline_.start(av::modkit::fromUtf8(config.getString("state_dir")));
         const std::string db = config.getString("db", "db/signatures.db");
         const fs::path dbPath = findDb(db);
         if (dbPath.empty()) {
@@ -286,8 +297,7 @@ public:
         std::vector<ps::Entry> entries = listProcesses(totals.unreadable);
         const bool signatures = wantSignatures(args);
         analyse(entries, signatures, totals);
-        report("proc.scan", totals, signatures);
-        return Outcome{};
+        return Outcome{true, {}, report("proc.scan", totals, signatures)};
     }
 
     Outcome autorunScan(const json::Value& args) {
@@ -295,8 +305,7 @@ public:
         std::vector<ps::Entry> entries = listAutorun();
         const bool signatures = wantSignatures(args);
         analyse(entries, signatures, totals);
-        report("autorun.scan", totals, signatures);
-        return Outcome{};
+        return Outcome{true, {}, report("autorun.scan", totals, signatures)};
     }
 
     Outcome audit(const json::Value& args) {
@@ -306,9 +315,42 @@ public:
         entries.insert(entries.end(), autorun.begin(), autorun.end());
         const bool signatures = wantSignatures(args);
         analyse(entries, signatures, totals);
-        report("system.audit", totals, signatures);
-        return Outcome{};
+        return Outcome{true, {}, report("system.audit", totals, signatures)};
     }
+
+    Outcome compare() {
+        std::lock_guard lock(compareMutex_);
+        if (compareResult_.getString("state") == "running") return {true, {}, compareResult_};
+        compareResult_ = json::Value::object();
+        compareResult_.set("state", json::Value::string("running"));
+        compareWorker_ = std::jthread([this](std::stop_token stop) {
+            auto result = json::Value::object();
+            try {
+                std::size_t unreadable = 0;
+                auto entries = listProcesses(unreadable, true);
+                auto autorun = listAutorun();
+                entries.insert(entries.end(), std::make_move_iterator(autorun.begin()), std::make_move_iterator(autorun.end()));
+                auto compared = baseline_.compare(entries, unreadable, stop);
+                result.set("state", json::Value::string("finished"));
+                result.set("report", std::move(compared.data));
+            } catch (const std::exception& e) {
+                result.set("state", json::Value::string("failed"));
+                result.set("error", json::Value::string(e.what()));
+            }
+            std::lock_guard lock(compareMutex_);
+            compareResult_ = std::move(result);
+        });
+        return {true, {}, compareResult_};
+    }
+
+    Outcome compareStatus() {
+        std::lock_guard lock(compareMutex_);
+        return {true, {}, compareResult_};
+    }
+
+    Outcome baselineStatus() { return baseline_.status(); }
+    Outcome commit(const json::Value& args) { return baseline_.commit(args); }
+    Outcome rollback(const json::Value& args) { return baseline_.rollback(args); }
 
 private:
     static bool wantSignatures(const json::Value& args) {
@@ -396,16 +438,17 @@ private:
     }
 
     // The report has no severity field, so the panel does not count it as a finding.
-    void report(const char* command, const Totals& totals, bool signatures) {
+    json::Value report(const char* command, const Totals& totals, bool signatures) {
         json::Value d = json::Value::object();
         d.set("command", json::Value::string(command));
         d.set("entries", json::Value::integer(static_cast<long long>(totals.entries)));
         d.set("findings", json::Value::integer(static_cast<long long>(totals.findings)));
         d.set("unreadable", json::Value::integer(static_cast<long long>(totals.unreadable)));
         d.set("signatures", json::Value::boolean(signatures && engine_ != nullptr));
-        rt_.event("proc_scanner.report", std::move(d));
+        rt_.event("proc_scanner.report", d);
         rt_.log(std::string(command) + ": " + std::to_string(totals.entries) + " entries, " + std::to_string(totals.findings) +
                 " findings, " + std::to_string(totals.unreadable) + " unreadable");
+        return d;
     }
 
     av::modkit::Runtime& rt_;
@@ -413,6 +456,10 @@ private:
     EnginePtr engine_;
     std::mutex cacheMutex_;
     std::map<std::string, Verdict> cache_;
+    proc_audit::Baseline baseline_;
+    std::mutex compareMutex_;
+    json::Value compareResult_ = json::Value::object();
+    std::jthread compareWorker_;
 };
 
 } // namespace
@@ -432,5 +479,10 @@ int main(int argc, char** argv) {
     rt.command("proc.scan", [&scanner](const json::Value& args) { return scanner.procScan(args); });
     rt.command("autorun.scan", [&scanner](const json::Value& args) { return scanner.autorunScan(args); });
     rt.command("system.audit", [&scanner](const json::Value& args) { return scanner.audit(args); });
+    rt.command("proc.compare", [&scanner](const json::Value&) { return scanner.compare(); });
+    rt.command("proc.compare_status", [&scanner](const json::Value&) { return scanner.compareStatus(); });
+    rt.command("proc.baseline_status", [&scanner](const json::Value&) { return scanner.baselineStatus(); });
+    rt.command("proc.baseline_commit", [&scanner](const json::Value& args) { return scanner.commit(args); });
+    rt.command("proc.baseline_rollback", [&scanner](const json::Value& args) { return scanner.rollback(args); });
     return rt.run();
 }

@@ -95,6 +95,7 @@ pub struct Analyzer {
     dns_bursts: HashMap<IpAddr, Window>,
     nx_bursts: HashMap<IpAddr, Window>,
     scans: HashMap<(IpAddr, IpAddr), PortWindow>,
+    tracked_port_count: usize,
     seen_dns: HashSet<(String, &'static str)>,
 }
 
@@ -107,12 +108,22 @@ impl Analyzer {
             dns_bursts: HashMap::new(),
             nx_bursts: HashMap::new(),
             scans: HashMap::new(),
+            tracked_port_count: 0,
             seen_dns: HashSet::new(),
         }
     }
 
     pub fn stats(&self) -> &Stats {
         &self.stats
+    }
+
+    pub(crate) fn tracked_keys(&self) -> usize {
+        self.tracked_port_count
+            + self.seen_ports.len()
+            + self.dns_bursts.len()
+            + self.nx_bursts.len()
+            + self.scans.len()
+            + self.seen_dns.len()
     }
 
     /// Analyzes one captured packet and returns the alerts it triggered.
@@ -166,14 +177,20 @@ impl Analyzer {
             .entry((d.src, d.dst))
             .or_insert_with(|| PortWindow::new(ts));
         if ts - entry.start > window {
+            self.tracked_port_count -= entry.ports.len();
             *entry = PortWindow::new(ts);
         }
-        entry.ports.insert(d.dst_port);
+        if !entry.alerted && entry.ports.insert(d.dst_port) {
+            self.tracked_port_count += 1;
+        }
         if entry.alerted || entry.ports.len() < threshold {
             return None;
         }
         entry.alerted = true;
-        let message = format!("{} distinct ports probed", entry.ports.len());
+        let count = entry.ports.len();
+        self.tracked_port_count -= count;
+        entry.ports = HashSet::new();
+        let message = format!("{count} distinct ports probed");
         Some(alert("port-scan", Severity::High, ts, d, &message))
     }
 

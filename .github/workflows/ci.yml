@@ -238,7 +238,12 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "${GITHUB_REF#refs/tags/}" \
+          tag="${GITHUB_REF#refs/tags/}"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            echo "Release already exists for $tag"
+            exit 0
+          fi
+          gh release create "$tag" \
             --title "AVScan ${GITHUB_REF#refs/tags/v}" \
             --verify-tag \
             --generate-notes \

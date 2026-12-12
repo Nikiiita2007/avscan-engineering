@@ -20,6 +20,9 @@ regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+semver = "1"
+toml = "1"
+zip = { version = "8", default-features = false, features = ["deflate"] }
 
 [dev-dependencies]
 avscan-manifest.workspace = true

@@ -5,6 +5,7 @@
 //! canonicalization followed by a later open has a race with filesystem changes.
 
 mod runtime;
+pub mod state;
 
 pub use runtime::{recv, KitError, Out, Workers};
 

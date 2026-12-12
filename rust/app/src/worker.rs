@@ -1,21 +1,23 @@
 //! The background thread of the window: starts the orchestrator, polls the API, stops everything.
 
 use crate::api::{Api, ModuleRow};
+use crate::capture::{self, Capture, RecoveredCapture};
 use crate::events::{self, BusEvent};
 use crate::history::{self, HistoryPage};
+use crate::settings::Settings;
 use crate::text;
 
 use avscan_launcher as launcher;
 use eframe::egui;
-use serde_json::Value;
-use std::fs::File;
+use serde_json::{json, Value};
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::Arc;
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 const POLL: Duration = Duration::from_secs(1);
 const STOP_WAIT: Duration = Duration::from_secs(8);
@@ -59,16 +61,41 @@ pub enum Event {
     History(Vec<BusEvent>),
     ScanHistory(Result<HistoryPage, String>),
     ExportedHistory(Result<PathBuf, String>),
+    SettingsLoaded(Result<Settings, String>),
+    OsvPreparation(Value),
+    SettingsSaved(Result<(), String>),
     Lagged(u64),
     Stream(String),
     CommandDone(Done),
+    CaptureProgress(Value),
+    CaptureDone(Result<Value, String>, bool),
+    CaptureRecovery(Result<Vec<RecoveredCapture>, String>),
+    WindowsFindings(Vec<Value>),
+    BackupStatus(Value),
+    ProcessVersions(Value),
+    IntegrityProfiles(Value),
+    WindowsExport(Result<PathBuf, String>),
 }
 
 pub enum Command {
-    Module { id: String, action: &'static str },
+    Module {
+        id: String,
+        action: &'static str,
+    },
     Run(Request),
     ScanHistory,
     ExportHistory,
+    SaveSettings(Settings),
+    ImportCapture(PathBuf),
+    RepeatCapture,
+    AnalyzeRecoveredCapture(String),
+    DeleteRecoveredCapture(String),
+    CancelCapture,
+    ExportWindows {
+        report: PathBuf,
+        key: PathBuf,
+        findings: Vec<Value>,
+    },
     Stop,
 }
 
@@ -182,13 +209,152 @@ fn stop_modules(api: &Api, rows: &[ModuleRow], session: Option<&mut launcher::Se
 
 /// Runs in its own thread: a command can take up to 30 s and must not stop the polling.
 fn run_command(api: &Api, tx: &Sender<Event>, ctx: &egui::Context, request: Request) {
-    let result = api.command(&request.module_id, &request.command, &request.args);
+    let result = api
+        .command(&request.module_id, &request.command, &request.args)
+        .and_then(|mut data| {
+            if request.command != "proc.compare" {
+                return Ok(data);
+            }
+            while data
+                .as_ref()
+                .is_some_and(|value| value["state"] == "running")
+            {
+                thread::sleep(Duration::from_millis(300));
+                data = api.command(&request.module_id, "proc.compare_status", &json!({}))?;
+            }
+            let report = data.ok_or("Модуль процессов не вернул результат.")?;
+            if report["state"] == "failed" {
+                return Err(report["error"]
+                    .as_str()
+                    .unwrap_or("Сравнение не завершено.")
+                    .into());
+            }
+            Ok(report.get("report").cloned())
+        });
     let done = Done {
         module_id: request.module_id,
         command: request.command,
         result,
     };
     emit(tx, ctx, Event::CommandDone(done));
+}
+
+fn osv_archives(directory: &Path) -> Vec<(PathBuf, u64, SystemTime)> {
+    ["crates.io", "npm"]
+        .into_iter()
+        .filter_map(|ecosystem| {
+            [
+                directory
+                    .join("osv-scalibr")
+                    .join(ecosystem)
+                    .join("all.zip"),
+                directory.join(ecosystem).join("all.zip"),
+            ]
+            .into_iter()
+            .find_map(|path| {
+                let meta = fs::symlink_metadata(&path).ok()?;
+                if !meta.file_type().is_file() {
+                    return None;
+                }
+                Some((path, meta.len(), meta.modified().ok()?))
+            })
+        })
+        .collect()
+}
+
+fn watch_osv(
+    api: Api,
+    settings: Receiver<Option<PathBuf>>,
+    events_tx: Sender<Event>,
+    ctx: egui::Context,
+    stop: Arc<AtomicBool>,
+) {
+    let mut directory = None;
+    let mut observed = Vec::new();
+    let mut submitted = None;
+    let mut last_change = Instant::now();
+    let mut active = false;
+    while !stop.load(Ordering::Relaxed) {
+        match settings.recv_timeout(POLL) {
+            Ok(next) if next != directory => {
+                directory = next;
+                observed.clear();
+                submitted = None;
+                last_change = Instant::now();
+            }
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+        let Some(path) = directory.as_deref() else {
+            continue;
+        };
+        let current = osv_archives(path);
+        if current != observed {
+            observed = current;
+            last_change = Instant::now();
+        }
+        if active {
+            if let Ok(Some(report)) = api.command("vuln_scanner", "vuln.osv_status", &json!({})) {
+                if report["state"] == "running" {
+                    continue;
+                }
+                active = false;
+                emit(&events_tx, &ctx, Event::OsvPreparation(report));
+            } else {
+                active = false;
+                submitted = None;
+            }
+        }
+        if submitted.as_ref() == Some(&observed) || last_change.elapsed() < Duration::from_secs(2) {
+            continue;
+        }
+        if observed.is_empty() {
+            emit(
+                &events_tx,
+                &ctx,
+                Event::OsvPreparation(json!({
+                    "directory": path, "state": "error", "message": "no OSV archives for Cargo or npm"
+                })),
+            );
+            submitted = Some(observed.clone());
+            continue;
+        }
+        let available = api.modules().is_ok_and(|rows| {
+            rows.iter().any(|row| {
+                row.id == "vuln_scanner"
+                    && row.state == "running"
+                    && row.commands.iter().any(|cmd| cmd == "vuln.prepare_osv")
+            })
+        });
+        if !available {
+            continue;
+        }
+        match api.command(
+            "vuln_scanner",
+            "vuln.prepare_osv",
+            &json!({"osv_directory":path}),
+        ) {
+            Ok(Some(report)) => {
+                active = true;
+                submitted = Some(observed.clone());
+                emit(&events_tx, &ctx, Event::OsvPreparation(report));
+            }
+            Err(error) if error.contains("already in progress") => active = true,
+            result => {
+                let message = result
+                    .err()
+                    .unwrap_or_else(|| "Нет ответа о подготовке базы".to_string());
+                emit(
+                    &events_tx,
+                    &ctx,
+                    Event::OsvPreparation(
+                        json!({"directory":path,"state":"error","message":message}),
+                    ),
+                );
+                submitted = Some(observed.clone());
+            }
+        }
+    }
 }
 
 fn run(
@@ -207,14 +373,47 @@ fn run(
     };
     let api = Api::new(link.port, &link.token);
     emit(tx, ctx, Event::Started(link.summary.clone()));
+    let settings_dir = link.log_path.parent();
     let stop = Arc::new(AtomicBool::new(false));
+    let (osv_tx, osv_rx) = mpsc::channel();
+    let (osv_api, osv_events, osv_ctx, osv_stop) =
+        (api.clone(), tx.clone(), ctx.clone(), stop.clone());
+    thread::spawn(move || watch_osv(osv_api, osv_rx, osv_events, osv_ctx, osv_stop));
+    if let Some(directory) = settings_dir {
+        let settings = Settings::load(directory).map_err(|e| e.to_string());
+        if let Ok(settings) = &settings {
+            let _ = osv_tx.send(settings.osv_directory.clone());
+        }
+        emit(tx, ctx, Event::SettingsLoaded(settings));
+    }
     events::spawn(&api, tx.clone(), ctx.clone(), stop.clone());
     if let Ok(list) = api.recent(HISTORY) {
         emit(tx, ctx, Event::History(list));
     }
     let mut rows: Vec<ModuleRow> = Vec::new();
     let mut last_log = String::new();
+    let mut windows_loaded = false;
+    let mut process_loaded = false;
+    let mut backup_loaded = false;
+    let mut profiles_loaded = false;
+    let mut capture = None;
+    let recovered = settings_dir
+        .map(capture::recoverable)
+        .transpose()
+        .map(Option::unwrap_or_default);
+    emit(tx, ctx, Event::CaptureRecovery(recovered.clone()));
+    let mut recovered = recovered.unwrap_or_default();
+    let mut import: Option<CaptureImport> = None;
     loop {
+        if import.as_ref().is_some_and(|job| job.thread.is_finished()) {
+            let job = import.take().expect("finished import");
+            let (staged, result) = job
+                .thread
+                .join()
+                .unwrap_or_else(|_| (None, Err("Ошибка сетевого анализа.".into())));
+            capture = staged;
+            emit(tx, ctx, Event::CaptureDone(result, capture.is_some()));
+        }
         match rx.recv_timeout(POLL) {
             Ok(Command::Stop) | Err(RecvTimeoutError::Disconnected) => break,
             Ok(Command::Module { id, action }) => {
@@ -222,11 +421,108 @@ fn run(
                     emit(tx, ctx, Event::ApiError(text));
                 }
             }
+            Ok(Command::SaveSettings(settings)) => {
+                let result = settings_dir
+                    .ok_or_else(|| "Папка профиля недоступна".to_string())
+                    .and_then(|directory| settings.save(directory).map_err(|e| e.to_string()));
+                if result.is_ok() {
+                    let _ = osv_tx.send(settings.osv_directory);
+                }
+                emit(tx, ctx, Event::SettingsSaved(result));
+            }
             Ok(Command::Run(request)) => {
                 let api = api.clone();
                 let tx = tx.clone();
                 let ctx = ctx.clone();
                 thread::spawn(move || run_command(&api, &tx, &ctx, request));
+            }
+            Ok(action @ (Command::ImportCapture(_) | Command::RepeatCapture)) => {
+                if import.is_none() {
+                    if let Some(directory) = settings_dir {
+                        let source = match action {
+                            Command::ImportCapture(path) => Some(path),
+                            _ => None,
+                        };
+                        import = Some(start_capture(
+                            source,
+                            directory.into(),
+                            capture.take(),
+                            api.clone(),
+                            tx.clone(),
+                            ctx.clone(),
+                        ));
+                    } else {
+                        emit(
+                            tx,
+                            ctx,
+                            Event::CaptureDone(
+                                Err("Папка профиля недоступна.".into()),
+                                capture.is_some(),
+                            ),
+                        );
+                    }
+                }
+            }
+            Ok(Command::CancelCapture) => {
+                if let Some(job) = &import {
+                    job.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+            Ok(Command::AnalyzeRecoveredCapture(id)) if import.is_none() => {
+                let result = if recovered.iter().any(|entry| entry.id == id) {
+                    settings_dir
+                        .ok_or_else(|| "Папка профиля недоступна.".to_string())
+                        .and_then(|directory| capture::adopt(directory, &id))
+                } else {
+                    Err("Временная копия не найдена.".into())
+                };
+                match result {
+                    Ok(staged) => {
+                        recovered.retain(|entry| entry.id != id);
+                        emit(tx, ctx, Event::CaptureRecovery(Ok(recovered.clone())));
+                        let directory = settings_dir.expect("verified profile directory");
+                        import = Some(start_capture(
+                            None,
+                            directory.into(),
+                            Some(staged),
+                            api.clone(),
+                            tx.clone(),
+                            ctx.clone(),
+                        ));
+                    }
+                    Err(error) => emit(tx, ctx, Event::CaptureDone(Err(error), capture.is_some())),
+                }
+            }
+            Ok(Command::DeleteRecoveredCapture(id)) if import.is_none() => {
+                let result = if recovered.iter().any(|entry| entry.id == id) {
+                    settings_dir
+                        .ok_or_else(|| "Папка профиля недоступна.".to_string())
+                        .and_then(|directory| capture::remove_recovered(directory, &id))
+                } else {
+                    Err("Временная копия не найдена.".into())
+                };
+                if result.is_ok() {
+                    recovered.retain(|entry| entry.id != id);
+                }
+                emit(
+                    tx,
+                    ctx,
+                    Event::CaptureRecovery(result.map(|()| recovered.clone())),
+                );
+            }
+            Ok(Command::AnalyzeRecoveredCapture(_) | Command::DeleteRecoveredCapture(_)) => {}
+            Ok(Command::ExportWindows {
+                report,
+                key,
+                findings,
+            }) => {
+                let tx = tx.clone();
+                let ctx = ctx.clone();
+                thread::spawn(move || {
+                    let result =
+                        crate::journal_export::write(&report, &key, &findings).map(|()| report);
+                    emit(&tx, &ctx, Event::WindowsExport(result));
+                });
             }
             Ok(action @ (Command::ScanHistory | Command::ExportHistory)) => {
                 let api = api.clone();
@@ -261,6 +557,59 @@ fn run(
         }
         match api.modules() {
             Ok(list) => {
+                if !list
+                    .iter()
+                    .any(|row| row.id == "backup_verifier" && row.state == "running")
+                {
+                    backup_loaded = false;
+                }
+                if !windows_loaded
+                    && list
+                        .iter()
+                        .any(|row| row.id == "log_hunter" && row.state == "running")
+                {
+                    if let Ok(Some(report)) =
+                        api.command("log_hunter", "log.windows_findings", &json!({}))
+                    {
+                        windows_loaded = true;
+                        if let Some(items) = report["findings"].as_array() {
+                            emit(tx, ctx, Event::WindowsFindings(items.clone()));
+                        }
+                    }
+                }
+                for (id, command, loaded, event) in [
+                    (
+                        "proc_scanner",
+                        "proc.baseline_status",
+                        &mut process_loaded,
+                        Event::ProcessVersions as fn(Value) -> Event,
+                    ),
+                    (
+                        "integrity_monitor",
+                        "integrity.profiles",
+                        &mut profiles_loaded,
+                        Event::IntegrityProfiles,
+                    ),
+                    (
+                        "backup_verifier",
+                        "backup.status",
+                        &mut backup_loaded,
+                        Event::BackupStatus,
+                    ),
+                ] {
+                    if !*loaded
+                        && list.iter().any(|row| {
+                            row.id == id
+                                && row.state == "running"
+                                && row.commands.iter().any(|name| name == command)
+                        })
+                    {
+                        if let Ok(Some(report)) = api.command(id, command, &json!({})) {
+                            *loaded = true;
+                            emit(tx, ctx, event(report));
+                        }
+                    }
+                }
                 rows.clone_from(&list);
                 emit(tx, ctx, Event::Modules(list));
             }
@@ -273,8 +622,46 @@ fn run(
         }
     }
     stop.store(true, Ordering::Relaxed);
+    if let Some(job) = import.take() {
+        job.cancel.store(true, Ordering::Relaxed);
+        let _ = job.thread.join();
+    }
+    drop(capture);
     stop_modules(&api, &rows, link.session.as_mut());
     emit(tx, ctx, Event::Stopped);
+}
+
+struct CaptureImport {
+    cancel: Arc<AtomicBool>,
+    thread: thread::JoinHandle<(Option<Capture>, Result<Value, String>)>,
+}
+
+fn start_capture(
+    source: Option<PathBuf>,
+    profile: PathBuf,
+    mut staged: Option<Capture>,
+    api: Api,
+    tx: Sender<Event>,
+    ctx: egui::Context,
+) -> CaptureImport {
+    let cancel = Arc::new(AtomicBool::new(false));
+    let stop = cancel.clone();
+    let thread = thread::spawn(move || {
+        let publish = |status| emit(&tx, &ctx, Event::CaptureProgress(status));
+        let repeat = source.is_none();
+        if let Some(source) = source {
+            match capture::stage(&source, &profile, &stop, &publish) {
+                Ok(capture) => staged = Some(capture),
+                Err(error) => return (staged, Err(error)),
+            }
+        }
+        let result = staged
+            .as_ref()
+            .ok_or_else(|| "Выберите локальный сетевой захват.".into())
+            .and_then(|capture| capture.analyze(&api, repeat, &stop, &publish));
+        (staged, result)
+    });
+    CaptureImport { cancel, thread }
 }
 
 #[cfg(test)]

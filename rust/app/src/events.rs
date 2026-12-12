@@ -130,7 +130,7 @@ fn reconnect_text(reason: &str, pause: u64) -> String {
 }
 
 fn run(target: &Target, sink: &Sink) {
-    let agent = Agent::new_with_defaults();
+    let agent: Agent = Agent::config_builder().proxy(None).build().into();
     let mut pause = 1;
     while !sink.stopped() {
         let mut connected = false;
